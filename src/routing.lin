@@ -1,0 +1,413 @@
+//! Orthogonal edge routing with bounding-box obstacle avoidance and interactive
+//! hit-testing (`HitTestNode`, `HitTestEdge`, `HitTestGroup`).
+
+import core.math
+
+fun AbsF64(v: F64) -> F64 {
+	if v < 0.0 { -v } else { v }
+}
+
+fun MinF64(a: F64, b: F64) -> F64 {
+	if a < b { a } else { b }
+}
+
+fun MaxF64(a: F64, b: F64) -> F64 {
+	if a > b { a } else { b }
+}
+
+fun ClampF64(v: F64, lo: F64, hi: F64) -> F64 {
+	if v < lo {
+		lo
+	} else if v > hi {
+		hi
+	} else {
+		v
+	}
+}
+
+/// Resolves an anchor point on `nl.bounds`, honoring any named `NodePort` or falling back to `defaultSide`.
+fun ResolvePortAnchor(nl: NodeLayout, portId: ?String, defaultSide: PortSide) -> Point2D {
+	var side = defaultSide
+	var offset = 0.5
+	if let .Some(pid) = portId {
+		var i: I64 = 0
+		for i < nl.node.ports.Len() {
+			if nl.node.ports[i].id == pid {
+				side = nl.node.ports[i].side
+				offset = ClampF64(nl.node.ports[i].offset, 0.05, 0.95)
+				break
+			}
+			i += 1
+		}
+	}
+	let r = nl.bounds
+	match side {
+		.North => Point2D.New(r.x + r.width * offset, r.y)
+		.South => Point2D.New(r.x + r.width * offset, r.Bottom())
+		.West => Point2D.New(r.x, r.y + r.height * offset)
+		.East => Point2D.New(r.Right(), r.y + r.height * offset)
+	}
+}
+
+/// Returns `true` if axis-aligned segment `(a, b)` intersects interior of inflated box `rect`.
+fun SegmentHitsBox(a: Point2D, b: Point2D, rect: Rect2D, clearance: F64) -> Bool {
+	let rx0 = rect.x - clearance
+	let ry0 = rect.y - clearance
+	let rx1 = rect.Right() + clearance
+	let ry1 = rect.Bottom() + clearance
+	let sx0 = MinF64(a.x, b.x)
+	let sx1 = MaxF64(a.x, b.x)
+	let sy0 = MinF64(a.y, b.y)
+	let sy1 = MaxF64(a.y, b.y)
+	sx1 > rx0 && sx0 < rx1 && sy1 > ry0 && sy0 < ry1
+}
+
+/// Checks if any segment in `pts` intersects any non-endpoint node bounding box.
+fun PathHitsAnyObstacle(pts: List[Point2D], nodes: List[NodeLayout], fromIdx: I64, toIdx: I64, clearance: F64) -> Bool {
+	var si: I64 = 0
+	for si + 1 < pts.Len() {
+		let a = pts[si]
+		let b = pts[si + 1]
+		var ni: I64 = 0
+		for ni < nodes.Len() {
+			if ni != fromIdx && ni != toIdx {
+				if SegmentHitsBox(a, b, nodes[ni].bounds, clearance) {
+					return true
+				}
+			}
+			ni += 1
+		}
+		si += 1
+	}
+	false
+}
+
+/// Removes collinear redundant points while preserving start and end anchors.
+fun SimplifyOrthogonal(pts: List[Point2D]) -> List[Point2D] {
+	if pts.Len() <= 2 {
+		return pts
+	}
+	let dedup: List[Point2D] = [pts[0]]
+	var i: I64 = 1
+	for i < pts.Len() {
+		let prev = dedup[dedup.Len() - 1]
+		let cur = pts[i]
+		if AbsF64(cur.x - prev.x) > 0.01 || AbsF64(cur.y - prev.y) > 0.01 {
+			dedup.Push(cur)
+		}
+		i += 1
+	}
+	if dedup.Len() <= 2 {
+		return dedup
+	}
+	let out: List[Point2D] = [dedup[0]]
+	i = 1
+	for i + 1 < dedup.Len() {
+		let a = out[out.Len() - 1]
+		let b = dedup[i]
+		let c = dedup[i + 1]
+		let sameX = AbsF64(a.x - b.x) < 0.01 && AbsF64(b.x - c.x) < 0.01
+		let sameY = AbsF64(a.y - b.y) < 0.01 && AbsF64(b.y - c.y) < 0.01
+		if !sameX && !sameY {
+			out.Push(b)
+		}
+		i += 1
+	}
+	out.Push(dedup[dedup.Len() - 1])
+	out
+}
+
+/// Computes the midpoint along an orthogonal polyline for placing edge labels.
+fun PolylineMidpoint(pts: List[Point2D]) -> Point2D {
+	if pts.Len() == 0 {
+		return Point2D.New(0.0, 0.0)
+	}
+	if pts.Len() == 1 {
+		return pts[0]
+	}
+	var total = 0.0
+	var i: I64 = 0
+	for i + 1 < pts.Len() {
+		total += AbsF64(pts[i + 1].x - pts[i].x) + AbsF64(pts[i + 1].y - pts[i].y)
+		i += 1
+	}
+	let half = total * 0.5
+	var acc = 0.0
+	i = 0
+	for i + 1 < pts.Len() {
+		let a = pts[i]
+		let b = pts[i + 1]
+		let seg = AbsF64(b.x - a.x) + AbsF64(b.y - a.y)
+		if acc + seg >= half && seg > 0.001 {
+			let t = (half - acc) / seg
+			return Point2D.New(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+		}
+		acc += seg
+		i += 1
+	}
+	pts[pts.Len() / 2]
+}
+
+/// Routes all edges orthogonally with bounding-box obstacle avoidance.
+pub fun RouteOrthogonalEdges(
+	graph: DiagramGraph,
+	nodes: List[NodeLayout],
+	rawFrom: List[I64],
+	rawTo: List[I64],
+	isReversed: List[Bool],
+	cfg: LayoutConfig,
+) -> List[EdgeLayout] {
+	let isLR = match cfg.direction {
+		.LeftToRight => true
+		.TopToBottom => false
+	}
+	// Precompute global bounding extent for guaranteed obstacle-free outer detour channels.
+	var globalMinX = 0.0
+	var globalMaxX = 0.0
+	var globalMinY = 0.0
+	var globalMaxY = 0.0
+	var ni: I64 = 0
+	for ni < nodes.Len() {
+		let r = nodes[ni].bounds
+		if ni == 0 {
+			globalMinX = r.x
+			globalMaxX = r.Right()
+			globalMinY = r.y
+			globalMaxY = r.Bottom()
+		} else {
+			if r.x < globalMinX {
+				globalMinX = r.x
+			}
+			if r.Right() > globalMaxX {
+				globalMaxX = r.Right()
+			}
+			if r.y < globalMinY {
+				globalMinY = r.y
+			}
+			if r.Bottom() > globalMaxY {
+				globalMaxY = r.Bottom()
+			}
+		}
+		ni += 1
+	}
+
+	let out: List[EdgeLayout] = []
+	var ei: I64 = 0
+	for ei < graph.edges.Len() {
+		let e = graph.edges[ei]
+		let u = rawFrom[ei]
+		let v = rawTo[ei]
+		let src = nodes[u]
+		let dst = nodes[v]
+		let rev = isReversed[ei]
+		let clear = cfg.obstacleClearance
+		let laneBump = (ei % 5) as F64 * 8.0
+
+		var pts: List[Point2D] = []
+		if u == v {
+			// Self-loop routed cleanly around the right/top edge of the node.
+			let r = src.bounds
+			let p0 = Point2D.New(r.Right(), r.CenterY() - 6.0)
+			let p1 = Point2D.New(r.Right() + clear + 16.0 + laneBump, r.CenterY() - 6.0)
+			let p2 = Point2D.New(r.Right() + clear + 16.0 + laneBump, r.y - clear - 12.0)
+			let p3 = Point2D.New(r.CenterX(), r.y - clear - 12.0)
+			let p4 = Point2D.New(r.CenterX(), r.y)
+			pts = SimplifyOrthogonal([p0, p1, p2, p3, p4])
+		} else if !isLR {
+			// Top-to-Bottom orthogonal routing.
+			let pStart = ResolvePortAnchor(src, e.fromPort, if rev { .North } else { .South })
+			let pEnd = ResolvePortAnchor(dst, e.toPort, if rev { .South } else { .North })
+			let stubOut = Point2D.New(pStart.x, if rev {
+				pStart.y - clear
+			} else {
+				pStart.y + clear
+			})
+			let stubIn = Point2D.New(pEnd.x, if rev { pEnd.y + clear } else { pEnd.y - clear })
+
+			if !rev && pStart.y < pEnd.y {
+				let midY = (pStart.y + pEnd.y) * 0.5
+				let direct = SimplifyOrthogonal([pStart, Point2D.New(pStart.x, midY), Point2D.New(pEnd.x, midY), pEnd])
+				if !PathHitsAnyObstacle(direct, nodes, u, v, clear * 0.5) {
+					pts = direct
+				} else {
+					// Find obstacle-free vertical detour channel (try right of local span, then left, then global right).
+					var localMinX = MinF64(src.bounds.x, dst.bounds.x)
+					var localMaxX = MaxF64(src.bounds.Right(), dst.bounds.Right())
+					let yLo = MinF64(pStart.y, pEnd.y)
+					let yHi = MaxF64(pStart.y, pEnd.y)
+					var k: I64 = 0
+					for k < nodes.Len() {
+						if k != u && k != v {
+							let ob = nodes[k].bounds
+							if ob.Bottom() >= yLo && ob.y <= yHi {
+								if ob.x < localMinX {
+									localMinX = ob.x
+								}
+								if ob.Right() > localMaxX {
+									localMaxX = ob.Right()
+								}
+							}
+						}
+						k += 1
+					}
+					let rightX = localMaxX + clear + 12.0 + laneBump
+					let leftX = localMinX - clear - 12.0 - laneBump
+					let candRight = SimplifyOrthogonal([
+						pStart, stubOut, Point2D.New(rightX, stubOut.y),
+						Point2D.New(rightX, stubIn.y), stubIn, pEnd,
+					])
+					if !PathHitsAnyObstacle(candRight, nodes, u, v, clear * 0.4) {
+						pts = candRight
+					} else {
+						let candLeft = SimplifyOrthogonal([
+							pStart, stubOut, Point2D.New(leftX, stubOut.y),
+							Point2D.New(leftX, stubIn.y), stubIn, pEnd,
+						])
+						if !PathHitsAnyObstacle(candLeft, nodes, u, v, clear * 0.4) {
+							pts = candLeft
+						} else {
+							let outerX = globalMaxX + clear + 20.0 + laneBump
+							pts = SimplifyOrthogonal([
+								pStart, stubOut, Point2D.New(outerX, stubOut.y),
+								Point2D.New(outerX, stubIn.y), stubIn, pEnd,
+							])
+						}
+					}
+				}
+			} else {
+				// Feedback/back-edge routed cleanly via outer right channel to avoid slicing layers.
+				let outerX = globalMaxX + clear + 18.0 + laneBump
+				pts = SimplifyOrthogonal([
+					pStart, stubOut, Point2D.New(outerX, stubOut.y), Point2D.New(outerX, stubIn.y),
+					stubIn, pEnd,
+				])
+			}
+		} else {
+			// Left-to-Right orthogonal routing.
+			let pStart = ResolvePortAnchor(src, e.fromPort, if rev { .West } else { .East })
+			let pEnd = ResolvePortAnchor(dst, e.toPort, if rev { .East } else { .West })
+			let stubOut = Point2D.New(
+				if rev {
+					pStart.x - clear
+				} else {
+					pStart.x + clear
+				},
+				pStart.y,
+			)
+			let stubIn = Point2D.New(if rev { pEnd.x + clear } else { pEnd.x - clear }, pEnd.y)
+
+			if !rev && pStart.x < pEnd.x {
+				let midX = (pStart.x + pEnd.x) * 0.5
+				let direct = SimplifyOrthogonal([pStart, Point2D.New(midX, pStart.y), Point2D.New(midX, pEnd.y), pEnd])
+				if !PathHitsAnyObstacle(direct, nodes, u, v, clear * 0.5) {
+					pts = direct
+				} else {
+					let outerY = globalMaxY + clear + 18.0 + laneBump
+					pts = SimplifyOrthogonal([
+						pStart, stubOut, Point2D.New(stubOut.x, outerY),
+						Point2D.New(stubIn.x, outerY), stubIn, pEnd,
+					])
+				}
+			} else {
+				let outerY = globalMaxY + clear + 18.0 + laneBump
+				pts = SimplifyOrthogonal([
+					pStart, stubOut, Point2D.New(stubOut.x, outerY), Point2D.New(stubIn.x, outerY),
+					stubIn, pEnd,
+				])
+			}
+		}
+
+		out.Push(EdgeLayout{
+			edge: e
+			points: pts
+			labelPos: PolylineMidpoint(pts)
+			reversedForLayout: rev
+		})
+		ei += 1
+	}
+	out
+}
+
+/// Interactive hit-testing for diagram nodes (honoring Circle and Diamond geometry).
+/// Returns the topmost matching node ID, or `None`.
+pub fun HitTestNode(layout: DiagramLayout, x: F64, y: F64) -> ?String {
+	var i = layout.nodes.Len() - 1
+	for i >= 0 {
+		let nl = layout.nodes[i]
+		let r = nl.bounds
+		if r.Contains(x, y) {
+			let hit = match nl.node.shape {
+				.Circle => {
+					let dx = (x - r.CenterX()) / (r.width * 0.5)
+					let dy = (y - r.CenterY()) / (r.height * 0.5)
+					dx * dx + dy * dy <= 1.0
+				}
+				.Diamond => {
+					let dx = AbsF64(x - r.CenterX()) / (r.width * 0.5)
+					let dy = AbsF64(y - r.CenterY()) / (r.height * 0.5)
+					dx + dy <= 1.0
+				}
+				_ => true
+			}
+			if hit {
+				return .Some(nl.node.id)
+			}
+		}
+		i -= 1
+	}
+	.None
+}
+
+/// Euclidean distance from point `(px, py)` to line segment `(a, b)`.
+fun PointToSegmentDist(px: F64, py: F64, a: Point2D, b: Point2D) -> F64 {
+	let dx = b.x - a.x
+	let dy = b.y - a.y
+	let lenSq = dx * dx + dy * dy
+	if lenSq <= 0.000001 {
+		let ex = px - a.x
+		let ey = py - a.y
+		return math.Sqrt(ex * ex + ey * ey)
+	}
+	let t = ClampF64(((px - a.x) * dx + (py - a.y) * dy) / lenSq, 0.0, 1.0)
+	let projX = a.x + t * dx
+	let projY = a.y + t * dy
+	let rx = px - projX
+	let ry = py - projY
+	math.Sqrt(rx * rx + ry * ry)
+}
+
+/// Interactive hit-testing for routed edges within pixel `tolerance`.
+/// Returns the closest matching edge ID within `tolerance`, or `None`.
+pub fun HitTestEdge(layout: DiagramLayout, x: F64, y: F64, tolerance: F64) -> ?String {
+	let tol = if tolerance < 0.5 { 0.5 } else { tolerance }
+	var bestDist = tol + 1.0
+	var bestId: ?String = .None
+	var i: I64 = 0
+	for i < layout.edges.Len() {
+		let el = layout.edges[i]
+		let pts = el.points
+		var s: I64 = 0
+		for s + 1 < pts.Len() {
+			let d = PointToSegmentDist(x, y, pts[s], pts[s + 1])
+			if d <= tol && d < bestDist {
+				bestDist = d
+				bestId = .Some(el.edge.id)
+			}
+			s += 1
+		}
+		i += 1
+	}
+	bestId
+}
+
+/// Interactive hit-testing for swimlane/group containers.
+pub fun HitTestGroup(layout: DiagramLayout, x: F64, y: F64) -> ?String {
+	var i = layout.groups.Len() - 1
+	for i >= 0 {
+		if layout.groups[i].bounds.Contains(x, y) {
+			return .Some(layout.groups[i].group.id)
+		}
+		i -= 1
+	}
+	.None
+}

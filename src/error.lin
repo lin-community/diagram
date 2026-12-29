@@ -1,0 +1,79 @@
+//! Typed error definitions for `diagram`.
+
+/// Error categories produced by graph validation, layout, routing, and export operations.
+pub enum DiagramErrorKind {
+	DuplicateId
+	UnknownNode
+	UnknownGroup
+	InvalidConfig
+	LimitExceeded
+	SvgValidationFailed
+	ExportFailure
+}
+
+def DiagramErrorKind {
+	/// Structural equality for `DiagramErrorKind`.
+	pub fun Eq(self, other: DiagramErrorKind) -> Bool {
+		match self {
+			.DuplicateId => match other {
+				.DuplicateId => true
+				_ => false
+			}
+			.UnknownNode => match other {
+				.UnknownNode => true
+				_ => false
+			}
+			.UnknownGroup => match other {
+				.UnknownGroup => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.SvgValidationFailed => match other {
+				.SvgValidationFailed => true
+				_ => false
+			}
+			.ExportFailure => match other {
+				.ExportFailure => true
+				_ => false
+			}
+		}
+	}
+
+	/// Human-readable kind string.
+	pub fun ToString(self) -> String {
+		match self {
+			.DuplicateId => "DuplicateId"
+			.UnknownNode => "UnknownNode"
+			.UnknownGroup => "UnknownGroup"
+			.InvalidConfig => "InvalidConfig"
+			.LimitExceeded => "LimitExceeded"
+			.SvgValidationFailed => "SvgValidationFailed"
+			.ExportFailure => "ExportFailure"
+		}
+	}
+}
+
+/// Structured error returned by fallible `diagram` operations.
+pub struct DiagramError {
+	pub kind: DiagramErrorKind
+	pub message: String
+}
+
+def DiagramError {
+	/// Constructs a new `DiagramError`.
+	pub fun New(kind: DiagramErrorKind, message: String) -> DiagramError {
+		DiagramError{ kind: kind; message: message }
+	}
+
+	/// Formats this error as `"<Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

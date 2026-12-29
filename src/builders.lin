@@ -1,0 +1,251 @@
+//! High-level domain builders for Flowcharts, State Machines, and Architecture Topologies.
+
+/// Fluent builder for Flowcharts (Start, Process, Decision, End).
+pub struct FlowchartBuilder {
+	graph: DiagramGraph
+	edgeSeq: I64
+}
+
+def FlowchartBuilder {
+	/// Starts a new flowchart with `title`.
+	pub fun New(title: String) -> FlowchartBuilder {
+		FlowchartBuilder{ graph: DiagramGraph.New(title); edgeSeq: 0 }
+	}
+
+	/// Adds a start terminator stadium node.
+	pub fun Start(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .Stadium
+		n.width = 130.0
+		n.height = 44.0
+		n.style = NodeStyle{
+			fillColor: 0xDCFCE7FFu32
+			strokeColor: 0x15803DFFu32
+			textColor: 0x14532DFFu32
+			strokeWidth: 1.8
+			cornerRadius: 22.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a standard process step node.
+	pub fun Process(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .RoundedRect
+		n.width = 150.0
+		n.height = 50.0
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a diamond branch decision node.
+	pub fun Decision(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .Diamond
+		n.width = 140.0
+		n.height = 76.0
+		n.style = NodeStyle{
+			fillColor: 0xFEF9C3FFu32
+			strokeColor: 0xA16207FFu32
+			textColor: 0x713F12FFu32
+			strokeWidth: 1.8
+			cornerRadius: 0.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds an end terminator stadium node.
+	pub fun End(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .Stadium
+		n.width = 130.0
+		n.height = 44.0
+		n.style = NodeStyle{
+			fillColor: 0xFEE2E2FFu32
+			strokeColor: 0xB91C1CFFu32
+			textColor: 0x7F1D1DFFu32
+			strokeWidth: 1.8
+			cornerRadius: 22.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Connects two flowchart nodes with an optional branch label.
+	pub fun Flow(var self, fromNode: String, toNode: String, label: String) {
+		self.edgeSeq += 1
+		var e = DiagramEdge.New("flow-" + self.edgeSeq.ToString(), fromNode, toNode)
+		e.label = label
+		self.graph.AddEdge(e)
+	}
+
+	/// Validates and returns the constructed `DiagramGraph`.
+	pub fun Build(self) -> DiagramGraph ! DiagramError {
+		try self.graph.Validate()
+		.Ok(self.graph)
+	}
+}
+
+/// Fluent builder for State Machines (Initial, State, Final, Transition).
+pub struct StateMachineBuilder {
+	graph: DiagramGraph
+	edgeSeq: I64
+}
+
+def StateMachineBuilder {
+	/// Starts a new state machine diagram.
+	pub fun New(title: String) -> StateMachineBuilder {
+		StateMachineBuilder{ graph: DiagramGraph.New(title); edgeSeq: 0 }
+	}
+
+	/// Adds an initial pseudo-state circle node.
+	pub fun Initial(var self, id: String) {
+		var n = DiagramNode.New(id, "Start")
+		n.shape = .Circle
+		n.width = 56.0
+		n.height = 56.0
+		n.style = NodeStyle{
+			fillColor: 0x0F172AFFu32
+			strokeColor: 0x0F172AFFu32
+			textColor: 0xFFFFFFFFu32
+			strokeWidth: 2.0
+			cornerRadius: 28.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a named state node.
+	pub fun State(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .RoundedRect
+		n.width = 144.0
+		n.height = 50.0
+		n.style = NodeStyle{
+			fillColor: 0xEFF6FFFFu32
+			strokeColor: 0x1D4ED8FFu32
+			textColor: 0x1E3A8AFFu32
+			strokeWidth: 1.8
+			cornerRadius: 12.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a terminal final state circle node.
+	pub fun Final(var self, id: String, label: String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .Circle
+		n.width = 64.0
+		n.height = 64.0
+		n.style = NodeStyle{
+			fillColor: 0xF1F5F9FFu32
+			strokeColor: 0x0F172AFFu32
+			textColor: 0x0F172AFFu32
+			strokeWidth: 3.0
+			cornerRadius: 32.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a labeled state transition edge.
+	pub fun Transition(var self, fromState: String, toState: String, event: String) {
+		self.edgeSeq += 1
+		var e = DiagramEdge.New("tr-" + self.edgeSeq.ToString(), fromState, toState)
+		e.label = event
+		self.graph.AddEdge(e)
+	}
+
+	/// Validates and returns the constructed `DiagramGraph`.
+	pub fun Build(self) -> DiagramGraph ! DiagramError {
+		try self.graph.Validate()
+		.Ok(self.graph)
+	}
+}
+
+/// Fluent builder for Cloud / System Architecture Topologies with swimlanes and `icons` glyphs.
+pub struct ArchitectureBuilder {
+	graph: DiagramGraph
+	edgeSeq: I64
+}
+
+def ArchitectureBuilder {
+	/// Starts a new architecture topology diagram.
+	pub fun New(title: String) -> ArchitectureBuilder {
+		ArchitectureBuilder{ graph: DiagramGraph.New(title); edgeSeq: 0 }
+	}
+
+	/// Adds a logical zone / swimlane container.
+	pub fun Zone(var self, id: String, title: String) {
+		self.graph.AddGroup(DiagramGroup.New(id, title))
+	}
+
+	/// Adds a service node optionally bound to a zone and `icons` vector glyph (e.g. `"server"`, `"api"`).
+	pub fun Service(var self, id: String, label: String, iconName: String, zoneId: ?String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .RoundedRect
+		n.width = 164.0
+		n.height = 56.0
+		n.iconName = if iconName.Len() > 0 {
+			.Some(iconName)
+		} else {
+			.None
+		}
+		n.groupId = zoneId
+		n.style = NodeStyle{
+			fillColor: 0xFFFFFFffu32
+			strokeColor: 0x2563EBFFu32
+			textColor: 0x0F172AFFu32
+			strokeWidth: 1.6
+			cornerRadius: 8.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a database storage cylinder node with the `"database"` icon.
+	pub fun Database(var self, id: String, label: String, zoneId: ?String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .Cylinder
+		n.width = 160.0
+		n.height = 60.0
+		n.iconName = .Some("database")
+		n.groupId = zoneId
+		n.style = NodeStyle{
+			fillColor: 0xF0FDF4FFu32
+			strokeColor: 0x16A34AFFu32
+			textColor: 0x14532DFFu32
+			strokeWidth: 1.6
+			cornerRadius: 6.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Adds a security gateway / edge node with the `"shield"` icon.
+	pub fun Gateway(var self, id: String, label: String, zoneId: ?String) {
+		var n = DiagramNode.New(id, label)
+		n.shape = .RoundedRect
+		n.width = 164.0
+		n.height = 56.0
+		n.iconName = .Some("shield")
+		n.groupId = zoneId
+		n.style = NodeStyle{
+			fillColor: 0xFEF3C7FFu32
+			strokeColor: 0xD97706FFu32
+			textColor: 0x78350FFFu32
+			strokeWidth: 1.6
+			cornerRadius: 8.0
+		}
+		self.graph.AddNode(n)
+	}
+
+	/// Connects two architecture components with a protocol/flow label.
+	pub fun Link(var self, fromNode: String, toNode: String, label: String, dashed: Bool) {
+		self.edgeSeq += 1
+		var e = DiagramEdge.New("link-" + self.edgeSeq.ToString(), fromNode, toNode)
+		e.label = label
+		e.dashed = dashed
+		self.graph.AddEdge(e)
+	}
+
+	/// Validates and returns the constructed `DiagramGraph`.
+	pub fun Build(self) -> DiagramGraph ! DiagramError {
+		try self.graph.Validate()
+		.Ok(self.graph)
+	}
+}

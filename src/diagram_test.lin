@@ -1,0 +1,224 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+fun StrContains(hay: String, needle: String) -> Bool {
+	bytes.FindBytes(bytes.FromStringBytes(hay), bytes.FromStringBytes(needle)) >= 0
+}
+
+fun MustOk[T](t: ^testing.Test, res: T ! DiagramError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected diagram error: " + e.ToString())
+			panic e.ToString()
+		}
+	}
+}
+
+/// Custom L3-style mock exporter verifying `DiagramExporter` DIP cleanly.
+struct SummaryTextExporter {}
+
+def SummaryTextExporter: DiagramExporter {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"summary"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/plain"
+	}
+
+	pub fun Export(self, layout: DiagramLayout) -> List[U8] ! DiagramError {
+		_ = self
+		let s = layout.title + ":" + layout.nodes.Len().ToString() + ":" + layout.edges.Len().ToString()
+		let raw = s.Bytes()
+		let out: List[U8] = []
+		var i: I64 = 0
+		for i < raw.Len() {
+			out.Push(raw[i])
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+fun ExportViaTrait[E](exp: E, layout: DiagramLayout) -> List[U8] ! DiagramError where E: DiagramExporter {
+	exp.Export(layout)
+}
+
+@Test
+fun TestSugiyamaCycleBreakingLayeringAndCrossingReduction(t: ^testing.Test) {
+	// Cyclic graph with crossing edges:
+	// Layer 0: a, b; Layer 1: c, d; edges a->d, b->c (initial crossing), plus back-edge d->a (cycle!)
+	var g = DiagramGraph.New("CyclicCrossing")
+	g.AddNode(DiagramNode.New("a", "A"))
+	g.AddNode(DiagramNode.New("b", "B"))
+	g.AddNode(DiagramNode.New("c", "C"))
+	g.AddNode(DiagramNode.New("d", "D"))
+	g.AddEdge(DiagramEdge.New("e1", "a", "d"))
+	g.AddEdge(DiagramEdge.New("e2", "b", "c"))
+	g.AddEdge(DiagramEdge.New("e3", "d", "a")) // feedback cycle!
+
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	t.Equal(layout.nodes.Len(), 4)
+	t.Equal(layout.edges.Len(), 3)
+	t.Equal(layout.reversedEdgeCount, 1)
+	// Barycenter sweep eliminates the crossing between a->d and b->c!
+	t.Equal(layout.crossingCount, 0)
+
+	// Verify layer ordering: roots at layer 0, targets at layer 1
+	let na = match layout.FindNode("a") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing node a")
+			return
+		}
+	}
+	let nd = match layout.FindNode("d") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing node d")
+			return
+		}
+	}
+	t.Assert(na.layer < nd.layer)
+	t.Assert(na.bounds.y < nd.bounds.y)
+}
+
+@Test
+fun TestOrthogonalObstacleAvoidanceAndHitTesting(t: ^testing.Test) {
+	// 3-layer chain a -> b -> c plus long skip edge a -> c that MUST detour around b!
+	var g = DiagramGraph.New("SkipAvoidance")
+	g.AddNode(DiagramNode.New("a", "Top"))
+	g.AddNode(DiagramNode.New("b", "Middle Blocker"))
+	g.AddNode(DiagramNode.New("c", "Bottom"))
+	g.AddEdge(DiagramEdge.New("e_ab", "a", "b"))
+	g.AddEdge(DiagramEdge.New("e_bc", "b", "c"))
+	g.AddEdge(DiagramEdge.New("e_skip", "a", "c"))
+
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let nb = match layout.FindNode("b") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing b")
+			return
+		}
+	}
+	let skipEdge = match layout.FindEdge("e_skip") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing e_skip")
+			return
+		}
+	}
+	// Detoured orthogonal path must have >= 4 points and never hit node b's box
+	t.Assert(skipEdge.points.Len() >= 4)
+	var s: I64 = 0
+	for s + 1 < skipEdge.points.Len() {
+		let p0 = skipEdge.points[s]
+		let p1 = skipEdge.points[s + 1]
+		// Every segment is strictly orthogonal (horizontal or vertical)
+		let dx = if p1.x >= p0.x {
+			p1.x - p0.x
+		} else {
+			p0.x - p1.x
+		}
+		let dy = if p1.y >= p0.y {
+			p1.y - p0.y
+		} else {
+			p0.y - p1.y
+		}
+		t.Assert(dx < 0.01 || dy < 0.01)
+		// Never penetrates middle blocker interior
+		t.Assert(!SegmentHitsBox(p0, p1, nb.bounds, 0.0))
+		s += 1
+	}
+
+	// Interactive hit-testing for node & edge
+	match HitTestNode(layout, nb.bounds.CenterX(), nb.bounds.CenterY()) {
+		.Some(id) => t.Equal(id, "b")
+		.None => t.Fail("HitTestNode missed node b")
+	}
+	match HitTestEdge(layout, skipEdge.labelPos.x, skipEdge.labelPos.y, 4.0) {
+		.Some(id) => t.Equal(id, "e_skip")
+		.None => t.Fail("HitTestEdge missed e_skip midpoint")
+	}
+	// Far outside coordinate misses both
+	t.Assert(HitTestNode(layout, -999.0, -999.0).IsNone())
+	t.Assert(HitTestEdge(layout, -999.0, -999.0, 4.0).IsNone())
+}
+
+@Test
+fun TestBuildersSvgXssSafetyCanvasAndExporterDip(t: ^testing.Test) {
+	// 1. Architecture topology with XSS payload in label + icons + swimlanes
+	var arch = ArchitectureBuilder.New("Cloud Architecture")
+	arch.Zone("edge", "Edge <script>alert(1)</script>")
+	arch.Zone("core", "Core Services")
+	arch.Gateway("gw", "API Gateway", .Some("edge"))
+	arch.Service("svc", "Order <img onerror=1>", "server", .Some("core"))
+	arch.Database("db", "Orders DB", .Some("core"))
+	arch.Link("gw", "svc", "gRPC", false)
+	arch.Link("svc", "db", "SQL", true)
+
+	let graph = MustOk(t, arch.Build())
+	let layout = MustOk(t, LayoutGraph(graph, LayoutConfig.Default()))
+	t.Equal(layout.groups.Len(), 2)
+	t.Assert(HitTestGroup(layout, layout.groups[0].bounds.x + 5.0, layout.groups[0].bounds.y + 5.0).IsSome())
+
+	// 2. SvgDiagramExporter: verifies strict XSS escaping & `svg.ParseSvg(..., true)` acceptance
+	let svgExp = SvgDiagramExporter.New()
+	t.Equal(svgExp.FormatName(), "svg")
+	let svgXml = MustOk(t, svgExp.ExportSvgString(layout))
+	t.Assert(StrContains(svgXml, "<svg "))
+	t.Assert(StrContains(svgXml, "&lt;script&gt;"))
+	t.Assert(!StrContains(svgXml, "<script>"))
+	t.Assert(!StrContains(svgXml, "<img "))
+	let svgBytes = MustOk(t, ExportViaTrait(svgExp, layout))
+	t.Equal(svgBytes.Len(), svgXml.Len())
+
+	// 3. CanvasDiagramExporter: crisp RGBA8888 output via draw2d + icons
+	let canvasExp = CanvasDiagramExporter.New()
+	t.Equal(canvasExp.FormatName(), "rgba8888")
+	let canvas = MustOk(t, canvasExp.RenderCanvas(layout))
+	t.Assert(canvas.Width() > 100)
+	t.Assert(canvas.Height() > 100)
+	let rgbaBytes = MustOk(t, ExportViaTrait(canvasExp, layout))
+	t.Equal(rgbaBytes.Len(), canvas.Width() * canvas.Height() * 4)
+
+	// 4. Custom DIP exporter
+	let sumBytes = MustOk(t, ExportViaTrait(SummaryTextExporter{}, layout))
+	t.Assert(sumBytes.Len() > 0)
+
+	// 5. Flowchart & StateMachine builders + LeftToRight direction
+	var fc = FlowchartBuilder.New("Approval")
+	fc.Start("s", "Start")
+	fc.Decision("d", "Valid?")
+	fc.Process("p", "Approve")
+	fc.End("e", "Done")
+	fc.Flow("s", "d", "")
+	fc.Flow("d", "p", "Yes")
+	fc.Flow("p", "e", "")
+	fc.Flow("d", "e", "No")
+	let fcGraph = MustOk(t, fc.Build())
+	var lrCfg = LayoutConfig.Default()
+	lrCfg.direction = .LeftToRight
+	let fcLayout = MustOk(t, LayoutGraph(fcGraph, lrCfg))
+	t.Equal(fcLayout.nodes.Len(), 4)
+
+	var sm = StateMachineBuilder.New("Order FSM")
+	sm.Initial("init")
+	sm.State("open", "Open")
+	sm.State("paid", "Paid")
+	sm.Final("closed", "Closed")
+	sm.Transition("init", "open", "create")
+	sm.Transition("open", "paid", "pay")
+	sm.Transition("paid", "closed", "ship")
+	sm.Transition("paid", "open", "refund")
+	let smGraph = MustOk(t, sm.Build())
+	let smLayout = MustOk(t, LayoutGraph(smGraph, LayoutConfig.Default()))
+	t.Equal(smLayout.nodes.Len(), 4)
+	t.Equal(smLayout.reversedEdgeCount, 1)
+}
