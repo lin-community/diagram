@@ -514,3 +514,56 @@ fun TestCustomExporterDipContract(t: ^testing.Test) {
 	let sumBytes = MustOk(t, ExportViaTrait(SummaryTextExporter{}, layout))
 	t.Equal(bytes.ToStringBytes(sumBytes), "DipDemo:2:1")
 }
+
+@Test
+fun TestCsrLayerPruningAndZeroAllocSvgFormattingParity(t: ^testing.Test) {
+	// Verify AppendCoord, AppendColorHex, and AppendSvgEscaped edge cases.
+	var sb = StringBuilder.New()
+	AppendCoord(var sb, 0.0)
+	sb.Append("|")
+	AppendCoord(var sb, -0.04)
+	sb.Append("|")
+	AppendCoord(var sb, -12.34)
+	sb.Append("|")
+	AppendCoord(var sb, 140.0)
+	sb.Append("|")
+	AppendCoord(var sb, 99.96)
+	sb.Append("|")
+	AppendColorHex(var sb, 0x0EA5E9FFu32)
+	sb.Append("|")
+	AppendSvgEscaped(var sb, #"A&B <C> "D" 'E'"#)
+	t.Equal(sb.Build(), "0|0|-12.3|140|100|#0ea5e9|A&amp;B &lt;C&gt; &quot;D&quot; &#39;E&#39;")
+
+	// Verify multi-layer spanning edge detours cleanly around intermediate layer obstacles.
+	var g = DiagramGraph.New("MultiLayerDetour")
+	g.AddNode(DiagramNode.New("n0", "Top"))
+	g.AddNode(DiagramNode.New("n1", "Mid1"))
+	g.AddNode(DiagramNode.New("n2", "Mid2"))
+	g.AddNode(DiagramNode.New("n3", "Bot"))
+	g.AddEdge(DiagramEdge.New("e01", "n0", "n1"))
+	g.AddEdge(DiagramEdge.New("e12", "n1", "n2"))
+	g.AddEdge(DiagramEdge.New("e23", "n2", "n3"))
+	g.AddEdge(DiagramEdge.New("e03", "n0", "n3"))
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	t.Equal(layout.nodes.Len(), 4)
+	t.Equal(layout.edges.Len(), 4)
+	// Long edge e03 must not intersect intermediate obstacles n1 or n2.
+	let longEdge = layout.edges[3]
+	t.Assert(longEdge.points.Len() >= 4, "long edge must route via detour")
+	var si: I64 = 0
+	for si + 1 < longEdge.points.Len() {
+		t.Assert(!SegmentHitsBox(longEdge.points[si], longEdge.points[si + 1], layout.nodes[1].bounds, 0.0))
+		t.Assert(!SegmentHitsBox(longEdge.points[si], longEdge.points[si + 1], layout.nodes[2].bounds, 0.0))
+		si += 1
+	}
+	// Fused LayoutGraph validation rejects duplicate edge IDs identically to Validate().
+	var dupEdge = DiagramGraph.New("DupEdge")
+	dupEdge.AddNode(DiagramNode.New("a", "A"))
+	dupEdge.AddNode(DiagramNode.New("b", "B"))
+	dupEdge.AddEdge(DiagramEdge.New("e1", "a", "b"))
+	dupEdge.AddEdge(DiagramEdge.New("e1", "b", "a"))
+	match LayoutGraph(dupEdge, LayoutConfig.Default()) {
+		.Ok(_) => t.Fail("duplicate edge id must fail in LayoutGraph")
+		.Err(e) => t.Assert(e.kind.Eq(.DuplicateId))
+	}
+}

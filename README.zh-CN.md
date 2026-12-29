@@ -51,6 +51,15 @@ let layout = try diagram.LayoutGraph(graph, diagram.LayoutConfig.Default())
 let svgXml = try diagram.SvgDiagramExporter.New().ExportSvgString(layout)
 ```
 
+## 基准测试
+
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --opt speed --samples 5 --time 200ms`，`0 unsafe`，`pure: true`）上实测：
+
+| 基准项 | `v0.1.1` | `v0.1.2` | 加速比 | 吞吐量 | 内存 / 分配次数 |
+| --- | --- | --- | --- | --- | --- |
+| `BenchDiagramLayout200Nodes` | `1.9 ms`（`746.8 KB`，`6,222 allocs`） | **`431.5 us`** | **4.40×** | — | **`194.7 KB`，`699 allocs`**（分配减少 `8.90×`） |
+| `BenchDiagramExportSvg` | `9.9 ms`（`3.0 MB`，`51,384 allocs`） | **`3.8 ms`** | **2.61×** | **`26.5 MB/s`** | **`1.7 MB`，`8,900 allocs`**（分配减少 `5.77×`） |
+
 ## 许可证
 
 采用 Apache-2.0 许可证，详见 [LICENSE](LICENSE)。
