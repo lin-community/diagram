@@ -79,7 +79,9 @@ fun CountCrossingsBetween(
 /// Runs the full Sugiyama layered DAG auto-layout and orthogonal obstacle-avoiding router.
 pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! DiagramError {
 	try graph.Validate()
-	if cfg.layerGap < 4.0 || cfg.nodeGap < 4.0 || cfg.margin < 0.0 || cfg.crossingPasses < 0 {
+	if !(cfg.layerGap >= 4.0 && cfg.layerGap < 1000000.0) ||
+			!(cfg.nodeGap >= 4.0 && cfg.nodeGap < 1000000.0) ||
+			!(cfg.margin >= 0.0 && cfg.margin < 1000000.0) || cfg.crossingPasses < 0 {
 		return .Err(DiagramError.New(.InvalidConfig, "diagram layout config contains invalid spacing or pass count"))
 	}
 

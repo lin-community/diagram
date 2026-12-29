@@ -272,8 +272,8 @@ def DiagramGraph {
 			if n.id.Len() == 0 || nodeMap.Get(n.id).IsSome() {
 				return .Err(DiagramError.New(.DuplicateId, "duplicate or empty node id: " + n.id))
 			}
-			if n.width <= 0.0 || n.height <= 0.0 {
-				return .Err(DiagramError.New(.InvalidConfig, "node dimensions must be positive: " + n.id))
+			if !(n.width > 0.0 && n.width < 1000000.0) || !(n.height > 0.0 && n.height < 1000000.0) {
+				return .Err(DiagramError.New(.InvalidConfig, "node dimensions must be finite and positive: " + n.id))
 			}
 			if let .Some(gid) = n.groupId {
 				if groupMap.Get(gid).IsNone() {

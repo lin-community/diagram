@@ -1,6 +1,6 @@
 [package]
 name = "diagram"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin L2 diagram and DAG layout engine: Sugiyama layered layout (DFS cycle breaking, longest-path layering, barycenter crossing reduction), orthogonal obstacle-avoiding edge routing, interactive hit-testing, Flowchart/StateMachine/Architecture builders, DiagramExporter DIP, XSS-safe SVG exporter (svg + icons), and RGBA bitmap exporter (draw2d)."

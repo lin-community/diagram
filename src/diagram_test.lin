@@ -34,14 +34,7 @@ def SummaryTextExporter: DiagramExporter {
 	pub fun Export(self, layout: DiagramLayout) -> List[U8] ! DiagramError {
 		_ = self
 		let s = layout.title + ":" + layout.nodes.Len().ToString() + ":" + layout.edges.Len().ToString()
-		let raw = s.Bytes()
-		let out: List[U8] = []
-		var i: I64 = 0
-		for i < raw.Len() {
-			out.Push(raw[i])
-			i += 1
-		}
-		.Ok(out)
+		.Ok(bytes.FromStringBytes(s))
 	}
 }
 
@@ -51,8 +44,6 @@ fun ExportViaTrait[E](exp: E, layout: DiagramLayout) -> List[U8] ! DiagramError 
 
 @Test
 fun TestSugiyamaCycleBreakingLayeringAndCrossingReduction(t: ^testing.Test) {
-	// Cyclic graph with crossing edges:
-	// Layer 0: a, b; Layer 1: c, d; edges a->d, b->c (initial crossing), plus back-edge d->a (cycle!)
 	var g = DiagramGraph.New("CyclicCrossing")
 	g.AddNode(DiagramNode.New("a", "A"))
 	g.AddNode(DiagramNode.New("b", "B"))
@@ -66,10 +57,8 @@ fun TestSugiyamaCycleBreakingLayeringAndCrossingReduction(t: ^testing.Test) {
 	t.Equal(layout.nodes.Len(), 4)
 	t.Equal(layout.edges.Len(), 3)
 	t.Equal(layout.reversedEdgeCount, 1)
-	// Barycenter sweep eliminates the crossing between a->d and b->c!
 	t.Equal(layout.crossingCount, 0)
 
-	// Verify layer ordering: roots at layer 0, targets at layer 1
 	let na = match layout.FindNode("a") {
 		.Some(v) => v
 		.None => {
@@ -90,7 +79,6 @@ fun TestSugiyamaCycleBreakingLayeringAndCrossingReduction(t: ^testing.Test) {
 
 @Test
 fun TestOrthogonalObstacleAvoidanceAndHitTesting(t: ^testing.Test) {
-	// 3-layer chain a -> b -> c plus long skip edge a -> c that MUST detour around b!
 	var g = DiagramGraph.New("SkipAvoidance")
 	g.AddNode(DiagramNode.New("a", "Top"))
 	g.AddNode(DiagramNode.New("b", "Middle Blocker"))
@@ -114,13 +102,11 @@ fun TestOrthogonalObstacleAvoidanceAndHitTesting(t: ^testing.Test) {
 			return
 		}
 	}
-	// Detoured orthogonal path must have >= 4 points and never hit node b's box
 	t.Assert(skipEdge.points.Len() >= 4)
 	var s: I64 = 0
 	for s + 1 < skipEdge.points.Len() {
 		let p0 = skipEdge.points[s]
 		let p1 = skipEdge.points[s + 1]
-		// Every segment is strictly orthogonal (horizontal or vertical)
 		let dx = if p1.x >= p0.x {
 			p1.x - p0.x
 		} else {
@@ -132,12 +118,10 @@ fun TestOrthogonalObstacleAvoidanceAndHitTesting(t: ^testing.Test) {
 			p0.y - p1.y
 		}
 		t.Assert(dx < 0.01 || dy < 0.01)
-		// Never penetrates middle blocker interior
 		t.Assert(!SegmentHitsBox(p0, p1, nb.bounds, 0.0))
 		s += 1
 	}
 
-	// Interactive hit-testing for node & edge
 	match HitTestNode(layout, nb.bounds.CenterX(), nb.bounds.CenterY()) {
 		.Some(id) => t.Equal(id, "b")
 		.None => t.Fail("HitTestNode missed node b")
@@ -146,53 +130,259 @@ fun TestOrthogonalObstacleAvoidanceAndHitTesting(t: ^testing.Test) {
 		.Some(id) => t.Equal(id, "e_skip")
 		.None => t.Fail("HitTestEdge missed e_skip midpoint")
 	}
-	// Far outside coordinate misses both
 	t.Assert(HitTestNode(layout, -999.0, -999.0).IsNone())
 	t.Assert(HitTestEdge(layout, -999.0, -999.0, 4.0).IsNone())
 }
 
 @Test
-fun TestBuildersSvgXssSafetyCanvasAndExporterDip(t: ^testing.Test) {
-	// 1. Architecture topology with XSS payload in label + icons + swimlanes
-	var arch = ArchitectureBuilder.New("Cloud Architecture")
-	arch.Zone("edge", "Edge <script>alert(1)</script>")
-	arch.Zone("core", "Core Services")
-	arch.Gateway("gw", "API Gateway", .Some("edge"))
-	arch.Service("svc", "Order <img onerror=1>", "server", .Some("core"))
-	arch.Database("db", "Orders DB", .Some("core"))
-	arch.Link("gw", "svc", "gRPC", false)
-	arch.Link("svc", "db", "SQL", true)
+fun TestEmptyGraphDisconnectedComponentsAndSelfLoops(t: ^testing.Test) {
+	// 1. Empty graph lays out cleanly to margin*2 and exports valid SVG.
+	let empty = DiagramGraph.New("Empty")
+	let emptyLayout = MustOk(t, LayoutGraph(empty, LayoutConfig.Default()))
+	t.Equal(emptyLayout.nodes.Len(), 0)
+	t.Equal(emptyLayout.edges.Len(), 0)
+	t.Assert(emptyLayout.width > 0.0 && emptyLayout.height > 0.0)
+	let emptySvg = MustOk(t, SvgDiagramExporter.New().ExportSvgString(emptyLayout))
+	t.Assert(StrContains(emptySvg, "<svg "))
+
+	// 2. Disconnected components (2 chains + 1 isolated node) + self-loop produce non-overlapping boxes.
+	var g = DiagramGraph.New("Disconnected")
+	g.AddNode(DiagramNode.New("a1", "A1"))
+	g.AddNode(DiagramNode.New("a2", "A2"))
+	g.AddNode(DiagramNode.New("b1", "B1"))
+	g.AddNode(DiagramNode.New("b2", "B2"))
+	g.AddNode(DiagramNode.New("iso", "Isolated"))
+	g.AddEdge(DiagramEdge.New("e_a", "a1", "a2"))
+	g.AddEdge(DiagramEdge.New("e_b", "b1", "b2"))
+	g.AddEdge(DiagramEdge.New("e_self", "iso", "iso"))
+
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	t.Equal(layout.nodes.Len(), 5)
+	t.Equal(layout.edges.Len(), 3)
+	// No two node rectangles may overlap.
+	var i: I64 = 0
+	for i < layout.nodes.Len() {
+		var j = i + 1
+		for j < layout.nodes.Len() {
+			let ra = layout.nodes[i].bounds
+			let rb = layout.nodes[j].bounds
+			let overlaps = ra.x < rb.Right() && ra.Right() > rb.x && ra.y < rb.Bottom() && ra.Bottom() > rb.y
+			t.Assert(!overlaps, "disconnected nodes must not overlap")
+			j += 1
+		}
+		i += 1
+	}
+	// Self-loop has >= 4 orthogonal detour points.
+	let selfEdge = match layout.FindEdge("e_self") {
+		.Some(e) => e
+		.None => {
+			t.Fail("missing self edge")
+			return
+		}
+	}
+	t.Assert(selfEdge.points.Len() >= 4)
+}
+
+@Test
+fun TestMultiNodeAndMutualCyclesDeterministicGeometry(t: ^testing.Test) {
+	// 3-cycle a->b->c->a plus mutual cycle b<->d.
+	var g = DiagramGraph.New("MultiCycle")
+	g.AddNode(DiagramNode.New("a", "A"))
+	g.AddNode(DiagramNode.New("b", "B"))
+	g.AddNode(DiagramNode.New("c", "C"))
+	g.AddNode(DiagramNode.New("d", "D"))
+	g.AddEdge(DiagramEdge.New("e1", "a", "b"))
+	g.AddEdge(DiagramEdge.New("e2", "b", "c"))
+	g.AddEdge(DiagramEdge.New("e3", "c", "a"))
+	g.AddEdge(DiagramEdge.New("e4", "b", "d"))
+	g.AddEdge(DiagramEdge.New("e5", "d", "b"))
+
+	let l1 = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let l2 = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	t.Assert(l1.reversedEdgeCount >= 2, "must break both cycles")
+	t.Equal(l1.width, l2.width)
+	t.Equal(l1.height, l2.height)
+	// Exact byte-for-byte SVG determinism across runs.
+	let svg1 = MustOk(t, SvgDiagramExporter.New().ExportSvgString(l1))
+	let svg2 = MustOk(t, SvgDiagramExporter.New().ExportSvgString(l2))
+	t.Equal(svg1, svg2)
+}
+
+@Test
+fun TestSequenceBuilderAndSvgExport(t: ^testing.Test) {
+	var seq = SequenceBuilder.New("Auth Flow")
+	seq.Participant("client", "Browser")
+	seq.Participant("api", "Auth API")
+	seq.Participant("db", "User DB")
+	seq.Message("client", "api", "POST /login", false)
+	seq.Message("api", "db", "SELECT user", false)
+	seq.Message("db", "api", "User row", true)
+	seq.Message("api", "client", "200 JWT", true)
+
+	let g = MustOk(t, seq.Build())
+	t.Equal(g.groups.Len(), 3)
+	t.Assert(g.nodes.Len() >= 7)
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let svgXml = MustOk(t, SvgDiagramExporter.New().ExportSvgString(layout))
+	t.Assert(StrContains(svgXml, "<title>Auth Flow</title>"))
+	t.Assert(StrContains(svgXml, "POST /login"))
+	t.Assert(StrContains(svgXml, "200 JWT"))
+	t.Assert(StrContains(svgXml, "<polyline points="), "dashed response uses Open arrowhead")
+}
+
+@Test
+fun TestMermaidExportParseAndSvgRoundTrip(t: ^testing.Test) {
+	let src = """
+		flowchart TD
+		  %% sample mermaid workflow
+		  subgraph edge ["Edge Zone"]
+		    gw["API Gateway"]
+		  end
+		  gw -->|"HTTPS"| auth{"Valid Token?"}
+		  auth -->|"Yes"| svc("Order Service")
+		  auth -.->|"No"| err(("401 Error"))
+		  svc --> db[("Orders DB")]
+		"""
+	let g = MustOk(t, ParseMermaid(src))
+	t.Equal(g.groups.Len(), 1)
+	t.Equal(g.nodes.Len(), 5)
+	t.Equal(g.edges.Len(), 4)
+
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let svgXml = MustOk(t, SvgDiagramExporter.New().ExportSvgString(layout))
+	t.Assert(StrContains(svgXml, "API Gateway"))
+	t.Assert(StrContains(svgXml, "Orders DB"))
+
+	// Export back to Mermaid via both function and DiagramExporter trait.
+	let mmd = ExportMermaid(g, .TopToBottom)
+	t.Assert(StrContains(mmd, "flowchart TD"))
+	t.Assert(StrContains(mmd, "subgraph edge"))
+	t.Assert(StrContains(mmd, #"-.->|"No"| err"#))
+	let mmdBytes = MustOk(t, ExportViaTrait(MermaidDiagramExporter.New(), layout))
+	t.Equal(bytes.ToStringBytes(mmdBytes), mmd)
+}
+
+@Test
+fun TestGraphvizDotExportParseAndSvgRoundTrip(t: ^testing.Test) {
+	let src = """
+		digraph "Pipeline" {
+		  rankdir=LR;
+		  subgraph cluster_ingest {
+		    label="Ingest Layer";
+		    src [label="Kafka", shape=cylinder];
+		  }
+		  chk [label="Validate", shape=diamond];
+		  sink [label="Warehouse", shape=box];
+		  src -> chk [label="events"];
+		  chk -> sink [label="clean", style=dashed];
+		}
+		"""
+	let g = MustOk(t, ParseDot(src))
+	t.Equal(g.title, "Pipeline")
+	t.Equal(g.groups.Len(), 1)
+	t.Equal(g.nodes.Len(), 3)
+	t.Equal(g.edges.Len(), 2)
+
+	var cfg = LayoutConfig.Default()
+	cfg.direction = .LeftToRight
+	let layout = MustOk(t, LayoutGraph(g, cfg))
+	let dotOut = ExportDot(g, .LeftToRight)
+	t.Assert(StrContains(dotOut, #"digraph "Pipeline""#))
+	t.Assert(StrContains(dotOut, "rankdir=LR;"))
+	t.Assert(StrContains(dotOut, "subgraph cluster_ingest"))
+	t.Assert(StrContains(dotOut, "style=dashed"))
+	let dotBytes = MustOk(t, ExportViaTrait(DotDiagramExporter.New(), layout))
+	t.Equal(bytes.ToStringBytes(dotBytes), dotOut)
+	let svgXml = MustOk(t, SvgDiagramExporter.New().ExportSvgString(layout))
+	t.Assert(StrContains(svgXml, "<title>Pipeline</title>"))
+}
+
+@Test
+fun TestSvgXssLabelTitleAndIdInjectionDefense(t: ^testing.Test) {
+	var arch = ArchitectureBuilder.New("Arch <script>alert(0)</script>")
+	arch.Zone(#"z" onload="x"#, "Edge <script>alert(1)</script>")
+	arch.Gateway("gw", "GW & <img onerror=1>", .Some(#"z" onload="x"#))
+	arch.Service("svc", #"Order 'Svc' "X""#, "server", .None)
+	arch.Link("gw", "svc", "<svg onload=alert(2)>", false)
 
 	let graph = MustOk(t, arch.Build())
 	let layout = MustOk(t, LayoutGraph(graph, LayoutConfig.Default()))
-	t.Equal(layout.groups.Len(), 2)
-	t.Assert(HitTestGroup(layout, layout.groups[0].bounds.x + 5.0, layout.groups[0].bounds.y + 5.0).IsSome())
-
-	// 2. SvgDiagramExporter: verifies strict XSS escaping & `svg.ParseSvg(..., true)` acceptance
-	let svgExp = SvgDiagramExporter.New()
-	t.Equal(svgExp.FormatName(), "svg")
-	let svgXml = MustOk(t, svgExp.ExportSvgString(layout))
-	t.Assert(StrContains(svgXml, "<svg "))
-	t.Assert(StrContains(svgXml, "&lt;script&gt;"))
+	let svgXml = MustOk(t, SvgDiagramExporter.New().ExportSvgString(layout))
 	t.Assert(!StrContains(svgXml, "<script>"))
 	t.Assert(!StrContains(svgXml, "<img "))
-	let svgBytes = MustOk(t, ExportViaTrait(svgExp, layout))
-	t.Equal(svgBytes.Len(), svgXml.Len())
+	t.Assert(!StrContains(svgXml, "<svg onload"))
+	t.Assert(!StrContains(svgXml, "onload=\"x"))
+	t.Assert(StrContains(svgXml, "&lt;script&gt;alert(0)&lt;/script&gt;"))
+	t.Assert(StrContains(svgXml, "&lt;script&gt;alert(1)&lt;/script&gt;"))
+	t.Assert(StrContains(svgXml, "&lt;svg onload=alert(2)&gt;"))
+}
 
-	// 3. CanvasDiagramExporter: crisp RGBA8888 output via draw2d + icons
-	let canvasExp = CanvasDiagramExporter.New()
-	t.Equal(canvasExp.FormatName(), "rgba8888")
-	let canvas = MustOk(t, canvasExp.RenderCanvas(layout))
-	t.Assert(canvas.Width() > 100)
-	t.Assert(canvas.Height() > 100)
-	let rgbaBytes = MustOk(t, ExportViaTrait(canvasExp, layout))
-	t.Equal(rgbaBytes.Len(), canvas.Width() * canvas.Height() * 4)
+@Test
+fun TestAllNodeShapesArrowStylesAndNamedPorts(t: ^testing.Test) {
+	var g = DiagramGraph.New("ShapesArrowsPorts")
+	var n1 = DiagramNode.New("r", "Rect")
+	n1.shape = .Rectangle
+	n1.ports = [NodePort{ id: "p_out"; side: .East; offset: 0.5 }]
+	var n2 = DiagramNode.New("d", "Diamond")
+	n2.shape = .Diamond
+	n2.ports = [NodePort{ id: "p_in"; side: .West; offset: 0.5 }]
+	var n3 = DiagramNode.New("c", "Circle")
+	n3.shape = .Circle
+	var n4 = DiagramNode.New("cyl", "Cylinder")
+	n4.shape = .Cylinder
+	var n5 = DiagramNode.New("st", "Stadium")
+	n5.shape = .Stadium
+	g.AddNode(n1)
+	g.AddNode(n2)
+	g.AddNode(n3)
+	g.AddNode(n4)
+	g.AddNode(n5)
 
-	// 4. Custom DIP exporter
-	let sumBytes = MustOk(t, ExportViaTrait(SummaryTextExporter{}, layout))
-	t.Assert(sumBytes.Len() > 0)
+	var e1 = DiagramEdge.New("e1", "r", "d")
+	e1.fromPort = .Some("p_out")
+	e1.toPort = .Some("p_in")
+	e1.arrowHead = .Normal
+	var e2 = DiagramEdge.New("e2", "d", "c")
+	e2.arrowHead = .Open
+	var e3 = DiagramEdge.New("e3", "c", "cyl")
+	e3.arrowHead = .Diamond
+	var e4 = DiagramEdge.New("e4", "cyl", "st")
+	e4.arrowHead = .None
+	g.AddEdge(e1)
+	g.AddEdge(e2)
+	g.AddEdge(e3)
+	g.AddEdge(e4)
 
-	// 5. Flowchart & StateMachine builders + LeftToRight direction
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let svgXml = MustOk(t, SvgDiagramExporter.New().ExportSvgString(layout))
+	t.Assert(StrContains(svgXml, "<circle "))
+	t.Assert(StrContains(svgXml, "<ellipse "))
+	t.Assert(StrContains(svgXml, "<polygon "))
+	t.Assert(StrContains(svgXml, "<polyline "))
+
+	// Verify Circle and Diamond precise geometric hit-testing (corner of bounding box misses!).
+	let nd = match layout.FindNode("d") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing diamond")
+			return
+		}
+	}
+	t.Assert(HitTestNode(layout, nd.bounds.CenterX(), nd.bounds.CenterY()).IsSome())
+	t.Assert(HitTestNode(layout, nd.bounds.x + 1.0, nd.bounds.y + 1.0).IsNone(), "corner outside diamond must miss")
+	let nc = match layout.FindNode("c") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing circle")
+			return
+		}
+	}
+	t.Assert(HitTestNode(layout, nc.bounds.CenterX(), nc.bounds.CenterY()).IsSome())
+	t.Assert(HitTestNode(layout, nc.bounds.x + 1.0, nc.bounds.y + 1.0).IsNone(), "corner outside circle must miss")
+}
+
+@Test
+fun TestFlowchartStateMachineAndLeftToRightLayout(t: ^testing.Test) {
 	var fc = FlowchartBuilder.New("Approval")
 	fc.Start("s", "Start")
 	fc.Decision("d", "Valid?")
@@ -207,6 +397,21 @@ fun TestBuildersSvgXssSafetyCanvasAndExporterDip(t: ^testing.Test) {
 	lrCfg.direction = .LeftToRight
 	let fcLayout = MustOk(t, LayoutGraph(fcGraph, lrCfg))
 	t.Equal(fcLayout.nodes.Len(), 4)
+	let ns = match fcLayout.FindNode("s") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing s")
+			return
+		}
+	}
+	let ne = match fcLayout.FindNode("e") {
+		.Some(v) => v
+		.None => {
+			t.Fail("missing e")
+			return
+		}
+	}
+	t.Assert(ns.bounds.x < ne.bounds.x, "LeftToRight must place start left of end")
 
 	var sm = StateMachineBuilder.New("Order FSM")
 	sm.Initial("init")
@@ -221,4 +426,91 @@ fun TestBuildersSvgXssSafetyCanvasAndExporterDip(t: ^testing.Test) {
 	let smLayout = MustOk(t, LayoutGraph(smGraph, LayoutConfig.Default()))
 	t.Equal(smLayout.nodes.Len(), 4)
 	t.Equal(smLayout.reversedEdgeCount, 1)
+}
+
+@Test
+fun TestCanvasDiagramExporterAndDimensionCap(t: ^testing.Test) {
+	var arch = ArchitectureBuilder.New("Cloud")
+	arch.Zone("core", "Core")
+	arch.Service("svc", "API", "server", .Some("core"))
+	arch.Database("db", "DB", .Some("core"))
+	arch.Link("svc", "db", "SQL", false)
+	let layout = MustOk(t, LayoutGraph(MustOk(t, arch.Build()), LayoutConfig.Default()))
+
+	let canvasExp = CanvasDiagramExporter.New()
+	t.Equal(canvasExp.FormatName(), "rgba8888")
+	let canvas = MustOk(t, canvasExp.RenderCanvas(layout))
+	t.Assert(canvas.Width() > 100)
+	t.Assert(canvas.Height() > 100)
+	let rgba = MustOk(t, ExportViaTrait(canvasExp, layout))
+	t.Equal(rgba.Len(), canvas.Width() * canvas.Height() * 4)
+
+	// Exceeding maxDimension fails closed with LimitExceeded.
+	var tinyExp = CanvasDiagramExporter.New()
+	tinyExp.maxDimension = 16
+	match tinyExp.RenderCanvas(layout) {
+		.Ok(_) => t.Fail("oversized canvas must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.LimitExceeded))
+	}
+}
+
+@Test
+fun TestGraphValidationAndConfigErrorPaths(t: ^testing.Test) {
+	// Duplicate node ID
+	var dup = DiagramGraph.New("Dup")
+	dup.AddNode(DiagramNode.New("a", "1"))
+	dup.AddNode(DiagramNode.New("a", "2"))
+	match dup.Validate() {
+		.Ok(_) => t.Fail("duplicate node id must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.DuplicateId))
+	}
+
+	// Unknown edge endpoint
+	var unk = DiagramGraph.New("Unk")
+	unk.AddNode(DiagramNode.New("a", "A"))
+	unk.AddEdge(DiagramEdge.New("e1", "a", "ghost"))
+	match unk.Validate() {
+		.Ok(_) => t.Fail("unknown edge endpoint must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.UnknownNode))
+	}
+
+	// Unknown group reference
+	var badGrp = DiagramGraph.New("BadGrp")
+	var n = DiagramNode.New("a", "A")
+	n.groupId = .Some("missing_grp")
+	badGrp.AddNode(n)
+	match badGrp.Validate() {
+		.Ok(_) => t.Fail("unknown group must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.UnknownGroup))
+	}
+
+	// Non-positive node dimensions & invalid layout config
+	var badDim = DiagramGraph.New("BadDim")
+	var zn = DiagramNode.New("a", "A")
+	zn.width = 0.0
+	badDim.AddNode(zn)
+	match badDim.Validate() {
+		.Ok(_) => t.Fail("zero width must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidConfig))
+	}
+
+	var valid = DiagramGraph.New("OK")
+	valid.AddNode(DiagramNode.New("a", "A"))
+	var badCfg = LayoutConfig.Default()
+	badCfg.layerGap = 1.0
+	match LayoutGraph(valid, badCfg) {
+		.Ok(_) => t.Fail("tiny layerGap must fail")
+		.Err(e) => t.Assert(e.kind.Eq(.InvalidConfig))
+	}
+}
+
+@Test
+fun TestCustomExporterDipContract(t: ^testing.Test) {
+	var g = DiagramGraph.New("DipDemo")
+	g.AddNode(DiagramNode.New("a", "Alpha"))
+	g.AddNode(DiagramNode.New("b", "Beta"))
+	g.AddEdge(DiagramEdge.New("e1", "a", "b"))
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let sumBytes = MustOk(t, ExportViaTrait(SummaryTextExporter{}, layout))
+	t.Equal(bytes.ToStringBytes(sumBytes), "DipDemo:2:1")
 }

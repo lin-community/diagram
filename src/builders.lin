@@ -249,3 +249,99 @@ def ArchitectureBuilder {
 		.Ok(self.graph)
 	}
 }
+
+/// Fluent builder for Sequence Diagrams (Participants + ordered synchronous/dashed messages).
+/// Models each participant as a logical swimlane group and emits ordered interaction nodes & edges.
+pub struct SequenceBuilder {
+	graph: DiagramGraph
+	participants: List[String]
+	lastNodeOf: Map[String, String]
+	stepSeq: I64
+	edgeSeq: I64
+}
+
+def SequenceBuilder {
+	/// Starts a new sequence diagram with `title`.
+	pub fun New(title: String) -> SequenceBuilder {
+		SequenceBuilder{
+			graph: DiagramGraph.New(title)
+			participants: []
+			lastNodeOf: [:]
+			stepSeq: 0
+			edgeSeq: 0
+		}
+	}
+
+	/// Registers a participant lifeline swimlane and header node.
+	pub fun Participant(var self, id: String, label: String) {
+		self.graph.AddGroup(DiagramGroup.New(id, label))
+		var hdr = DiagramNode.New(id, label)
+		hdr.shape = .Rectangle
+		hdr.width = 136.0
+		hdr.height = 42.0
+		hdr.groupId = .Some(id)
+		hdr.style = NodeStyle{
+			fillColor: 0xE0F2FEFFu32
+			strokeColor: 0x0284C7FFu32
+			textColor: 0x0C4A6EFFu32
+			strokeWidth: 1.8
+			cornerRadius: 4.0
+		}
+		self.graph.AddNode(hdr)
+		self.participants.Push(id)
+		self.lastNodeOf.Set(id, id)
+	}
+
+	/// Appends an ordered message from participant `fromId` to participant `toId`.
+	pub fun Message(var self, fromId: String, toId: String, label: String, dashed: Bool) {
+		self.stepSeq += 1
+		let srcAnchor = match self.lastNodeOf.Get(fromId) {
+			.Some(nid) => nid
+			.None => fromId
+		}
+		let dstStepId = "${toId}_step_${self.stepSeq}"
+		var stepNode = DiagramNode.New(dstStepId, if label.Len() > 0 {
+			label
+		} else {
+			"Step ${self.stepSeq}"
+		})
+		stepNode.shape = .RoundedRect
+		stepNode.width = 148.0
+		stepNode.height = 42.0
+		stepNode.groupId = if self.lastNodeOf.Has(toId) {
+			.Some(toId)
+		} else {
+			.None
+		}
+		stepNode.style = NodeStyle{
+			fillColor: if dashed { 0xF8FAFCFFu32 } else { 0xFFFFFFffu32 }
+			strokeColor: 0x475569FFu32
+			textColor: 0x0F172AFFu32
+			strokeWidth: 1.4
+			cornerRadius: 6.0
+		}
+		self.graph.AddNode(stepNode)
+		if let .Some(prevDst) = self.lastNodeOf.Get(toId) {
+			if prevDst != srcAnchor {
+				self.edgeSeq += 1
+				var lifeline = DiagramEdge.New("life-" + self.edgeSeq.ToString(), prevDst, dstStepId)
+				lifeline.dashed = true
+				lifeline.arrowHead = .None
+				self.graph.AddEdge(lifeline)
+			}
+		}
+		self.edgeSeq += 1
+		var msgEdge = DiagramEdge.New("msg-" + self.edgeSeq.ToString(), srcAnchor, dstStepId)
+		msgEdge.label = label
+		msgEdge.dashed = dashed
+		msgEdge.arrowHead = if dashed { .Open } else { .Normal }
+		self.graph.AddEdge(msgEdge)
+		self.lastNodeOf.Set(toId, dstStepId)
+	}
+
+	/// Validates and returns the constructed `DiagramGraph`.
+	pub fun Build(self) -> DiagramGraph ! DiagramError {
+		try self.graph.Validate()
+		.Ok(self.graph)
+	}
+}

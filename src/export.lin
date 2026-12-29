@@ -113,6 +113,11 @@ def SvgDiagramExporter {
 		sb.AppendByte(b' ')
 		sb.Append(FmtCoord(h))
 		sb.Append("\">")
+		if layout.title.Len() > 0 {
+			sb.Append("<title>")
+			sb.Append(icons.EscapeSvgAttr(layout.title))
+			sb.Append("</title>")
+		}
 
 		// Background rect
 		sb.Append(#"<rect x="0" y="0" width=""#)
@@ -187,29 +192,74 @@ def SvgDiagramExporter {
 				}
 				sb.Append("\"/>")
 
-				// Arrowhead
-				let drawArrow = match el.edge.arrowHead {
-					.None => false
-					_ => true
-				}
-				if drawArrow {
-					let last = el.points.Len() - 1
-					let tri = ComputeArrowTriangle(el.points[last - 1], el.points[last], 9.0)
-					sb.Append(#"<polygon points=""#)
-					sb.Append(FmtCoord(tri[0].x))
-					sb.AppendByte(b',')
-					sb.Append(FmtCoord(tri[0].y))
-					sb.AppendByte(b' ')
-					sb.Append(FmtCoord(tri[1].x))
-					sb.AppendByte(b',')
-					sb.Append(FmtCoord(tri[1].y))
-					sb.AppendByte(b' ')
-					sb.Append(FmtCoord(tri[2].x))
-					sb.AppendByte(b',')
-					sb.Append(FmtCoord(tri[2].y))
-					sb.Append(#"" fill=""#)
-					sb.Append(strokeHex)
-					sb.Append("\"/>")
+				// Arrowhead honoring ArrowStyle (.Normal, .Open, .Diamond, .None)
+				let last = el.points.Len() - 1
+				match el.edge.arrowHead {
+					.None => {}
+					.Normal => {
+						let tri = ComputeArrowTriangle(el.points[last - 1], el.points[last], 9.0)
+						sb.Append(#"<polygon points=""#)
+						sb.Append(FmtCoord(tri[0].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[0].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[1].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[1].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[2].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[2].y))
+						sb.Append(#"" fill=""#)
+						sb.Append(strokeHex)
+						sb.Append("\"/>")
+					}
+					.Open => {
+						let tri = ComputeArrowTriangle(el.points[last - 1], el.points[last], 9.0)
+						sb.Append(#"<polyline points=""#)
+						sb.Append(FmtCoord(tri[1].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[1].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[0].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[0].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[2].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[2].y))
+						sb.Append(#"" fill="none" stroke=""#)
+						sb.Append(strokeHex)
+						sb.Append(#"" stroke-width=""#)
+						sb.Append(FmtCoord(el.edge.style.strokeWidth))
+						sb.Append("\"/>")
+					}
+					.Diamond => {
+						let tri = ComputeArrowTriangle(el.points[last - 1], el.points[last], 7.0)
+						let midX = (tri[1].x + tri[2].x) * 0.5
+						let midY = (tri[1].y + tri[2].y) * 0.5
+						let tailX = 2.0 * midX - tri[0].x
+						let tailY = 2.0 * midY - tri[0].y
+						sb.Append(#"<polygon points=""#)
+						sb.Append(FmtCoord(tri[0].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[0].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[1].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[1].y))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tailX))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tailY))
+						sb.AppendByte(b' ')
+						sb.Append(FmtCoord(tri[2].x))
+						sb.AppendByte(b',')
+						sb.Append(FmtCoord(tri[2].y))
+						sb.Append(#"" fill=""#)
+						sb.Append(strokeHex)
+						sb.Append("\"/>")
+					}
 				}
 
 				if el.edge.label.Len() > 0 {
