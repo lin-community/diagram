@@ -23,9 +23,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
+rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
 pkg = "lin-community/gzip"
-version = "0.3.3"
+version = "0.3.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -33,9 +33,9 @@ deps = ["bytes"]
 name = "icons"
 git = "https://github.com/lin-community/icons.git"
 requested = "version:>=0.1.0"
-rev = "4676629f5d61c61648ed45646908a339de999737"
+rev = "6c67aca9fb9a9a9fec708fbc4b531f6ffb85d0a7"
 pkg = "lin-community/icons"
-version = "0.1.1"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["draw2d"]
 
