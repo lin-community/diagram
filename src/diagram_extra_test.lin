@@ -1,0 +1,101 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Test
+fun TestSvgExportStreamingParityAndStyleOverrides(t: ^testing.Test) {
+	var g = DiagramGraph.New("StyleOverrides")
+	var n1 = DiagramNode.New("a", "Default Node")
+	n1.iconName = .Some("server")
+	var n2 = DiagramNode.New("b", "Custom Node")
+	n2.iconName = .Some("server")
+	n2.style.textColor = 0xDC2626FFu32
+	n2.style.strokeWidth = 3.0
+	var n3 = DiagramNode.New("c", "Database Node")
+	n3.iconName = .Some("database")
+	n3.shape = .Cylinder
+	g.AddNode(n1)
+	g.AddNode(n2)
+	g.AddNode(n3)
+
+	var e1 = DiagramEdge.New("e1", "a", "b")
+	e1.arrowHead = .Normal
+	var e2 = DiagramEdge.New("e2", "b", "c")
+	e2.arrowHead = .Open
+	e2.style.strokeWidth = 2.5
+	e2.label = "custom"
+	g.AddEdge(e1)
+	g.AddEdge(e2)
+
+	let layout = MustOk(t, LayoutGraph(g, LayoutConfig.Default()))
+	let exp = SvgDiagramExporter.New()
+	let xmlStr = MustOk(t, exp.ExportSvgString(layout))
+	let xmlBytes = MustOk(t, exp.Export(layout))
+	t.Equal(bytes.ToStringBytes(xmlBytes), xmlStr)
+	t.Assert(StrContains(xmlStr, ##"fill="#dc2626""##), "custom node text color override must be emitted")
+	t.Assert(StrContains(xmlStr, #"stroke-width="3""#), "custom node strokeWidth override must be emitted")
+	t.Assert(StrContains(xmlStr, #"stroke-width="2.5""#), "custom edge strokeWidth override must be emitted")
+
+	var rawExp = SvgDiagramExporter.New()
+	rawExp.verifyWithSvgParser = false
+	let rawStr = MustOk(t, rawExp.ExportSvgString(layout))
+	let rawBytes = MustOk(t, rawExp.Export(layout))
+	t.Equal(bytes.ToStringBytes(rawBytes), rawStr)
+	t.Equal(rawStr, xmlStr)
+}
+
+@Test
+fun TestBarycenterMultiPassCrossingSwapAndDirectPublicRouting(t: ^testing.Test) {
+	// 3 layers with crossed edges that require barycenter reordering across passes.
+	var g = DiagramGraph.New("Crossed3Layer")
+	g.AddNode(DiagramNode.New("t0", "T0"))
+	g.AddNode(DiagramNode.New("t1", "T1"))
+	g.AddNode(DiagramNode.New("m0", "M0"))
+	g.AddNode(DiagramNode.New("m1", "M1"))
+	g.AddNode(DiagramNode.New("b0", "B0"))
+	g.AddNode(DiagramNode.New("b1", "B1"))
+	g.AddEdge(DiagramEdge.New("e1", "t0", "m1"))
+	g.AddEdge(DiagramEdge.New("e2", "t1", "m0"))
+	g.AddEdge(DiagramEdge.New("e3", "m1", "b0"))
+	g.AddEdge(DiagramEdge.New("e4", "m0", "b1"))
+
+	let cfg = LayoutConfig.Default()
+	let layout = MustOk(t, LayoutGraph(g, cfg))
+	t.Equal(layout.crossingCount, 0)
+	t.Equal(layout.nodes.Len(), 6)
+	t.Equal(layout.edges.Len(), 4)
+
+	// Verify direct public RouteOrthogonalEdges produces valid orthogonal paths.
+	let directEdges = RouteOrthogonalEdges(
+		g,
+		layout.nodes,
+		[0, 1, 3, 2],
+		[3, 2, 4, 5],
+		[false, false, false, false],
+		cfg,
+	)
+	t.Equal(directEdges.Len(), 4)
+	var i: I64 = 0
+	for i < directEdges.Len() {
+		t.Assert(directEdges[i].points.Len() >= 2)
+		i += 1
+	}
+}
+
+@Test
+fun TestHitTestGroupAndEdgeTolerance(t: ^testing.Test) {
+	var arch = ArchitectureBuilder.New("Zones")
+	arch.Zone("z1", "Zone One")
+	arch.Service("s1", "Svc 1", "server", .Some("z1"))
+	arch.Service("s2", "Svc 2", "server", .Some("z1"))
+	arch.Link("s1", "s2", "gRPC", false)
+	let layout = MustOk(t, LayoutGraph(MustOk(t, arch.Build()), LayoutConfig.Default()))
+	t.Equal(layout.groups.Len(), 1)
+	let grpBounds = layout.groups[0].bounds
+	match HitTestGroup(layout, grpBounds.x + 4.0, grpBounds.y + 4.0) {
+		.Some(gid) => t.Equal(gid, "z1")
+		.None => t.Fail("HitTestGroup missed z1")
+	}
+	t.Assert(HitTestGroup(layout, -500.0, -500.0).IsNone())
+}

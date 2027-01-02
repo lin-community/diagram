@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/diagram" = "0.1.0"
+"lin-community/diagram" = "0.1.4"
 ```
 
 需要 Lin `>=0.22.0`，仅依赖 L1/L2 包：`lin-community/svg`、`lin-community/draw2d`、`lin-community/icons` 与 `lin-community/bytes`。
@@ -18,20 +18,22 @@
 - **完整图表数据模型（`src/model.lin`）**：
   - 节点支持多种几何形状（`Rectangle`、`RoundedRect`、`Diamond`、`Circle`、`Cylinder`、`Stadium`）、命名端口（`North`/`South`/`East`/`West`）、`icons` 矢量图标、样式与泳道/分组归属。
   - 有向边支持端口绑定、标签、虚线样式与箭头样式（`None`/`Normal`/`Open`/`Diamond`）。
-- **Sugiyama 分层 DAG 自动布局（`src/layout.lin`）**：
-  - 迭代三色 DFS 反馈弧反转破环。
-  - Kahn 拓扑排序最长路径分层。
-  - 多轮自上而下/自下而上重心法（Barycenter）交叉减少。
+- **Sugiyama 分层 DAG 自动布局（`src/layout.lin`、`src/layout_index.lin`、`src/layout_dag.lin`、`src/layout_crossing.lin`）**：
+  - 迭代三色 DFS 反馈弧反转破环，无环 DAG 复用 CSR 缓冲区零多余拷贝。
+  - Kahn 拓扑排序最长路径分层与扁平 CSR 分层存储。
+  - 多轮自上而下/自下而上重心法（Barycenter）交叉减少与不动点早停。
   - 居中坐标排布（支持 `TopToBottom` 与 `LeftToRight`）及泳道/分组包围盒自动计算。
-- **正交避障路由与交互拾取（`src/routing.lin`）**：
-  - 曼哈顿正交折线路由，支持节点包围盒避障与自环/回边通道。
+- **正交避障路由与交互拾取（`src/routing.lin`、`src/routing_geom.lin`、`src/hittest.lin`）**：
+  - 曼哈顿正交折线路由，支持单调层区间剪枝、节点包围盒避障与自环/回边通道。
   - 交互式编辑器拾取检测（`HitTestNode`、`HitTestEdge`、`HitTestGroup`）。
 - **领域构建器（`src/builders.lin`）**：
-  - 内置 `FlowchartBuilder`（流程图）、`StateMachineBuilder`（状态机）与 `ArchitectureBuilder`（架构拓扑与泳道）。
-- **可扩展 `DiagramExporter` 依赖倒置接口（`src/export.lin`）**：
+  - 内置 `FlowchartBuilder`（流程图）、`StateMachineBuilder`（状态机）、`ArchitectureBuilder`（架构拓扑与泳道）与 `SequenceBuilder`（时序图）。
+- **可扩展 `DiagramExporter` 依赖倒置接口（`src/export.lin`、`src/export_svg.lin`、`src/export_canvas.lin`）**：
   - `pub trait DiagramExporter` 允许上层 L3/L4 包无侵入接入 PDF/DOCX/PPTX 导出，保持 `diagram` 严格 L2。
-  - `SvgDiagramExporter`：结合 `icons` 矢量路径生成 XSS 安全 SVG，并通过 `svg.ParseSvg(..., true)` 校验。
+  - `SvgDiagramExporter`：结合 `icons` 矢量路径生成 XSS 安全 SVG，并通过 `svg.SanitizeSvg` / `svg.SanitizeSvgInto` 流式校验与清洗。
   - `CanvasDiagramExporter`：基于 `draw2d` 与 `icons` 渲染抗锯齿 RGBA8888 位图。
+- **Mermaid 与 Graphviz DOT 互通（`src/text_formats.lin`、`src/parse_mermaid.lin`、`src/parse_dot.lin`）**：
+  - 支持 `ExportMermaid` / `ExportDot`、`MermaidDiagramExporter` / `DotDiagramExporter` 与 `ParseMermaid` / `ParseDot`。
 
 ## 快速示例
 
@@ -53,12 +55,12 @@ let svgXml = try diagram.SvgDiagramExporter.New().ExportSvgString(layout)
 
 ## 基准测试
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --opt speed --samples 5 --time 200ms`，`0 unsafe`，`pure: true`）上实测：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`，`0 unsafe`，`pure: true`）上实测：
 
-| 基准项 | `v0.1.1` | `v0.1.2` | 加速比 | 吞吐量 | 内存 / 分配次数 |
+| 基准项 | `v0.1.3` | `v0.1.4` | 变化 | 吞吐量 | 内存 / 分配次数 |
 | --- | --- | --- | --- | --- | --- |
-| `BenchDiagramLayout200Nodes` | `1.9 ms`（`746.8 KB`，`6,222 allocs`） | **`431.5 us`** | **4.40×** | — | **`194.7 KB`，`699 allocs`**（分配减少 `8.90×`） |
-| `BenchDiagramExportSvg` | `9.9 ms`（`3.0 MB`，`51,384 allocs`） | **`3.8 ms`** | **2.61×** | **`26.5 MB/s`** | **`1.7 MB`，`8,900 allocs`**（分配减少 `5.77×`） |
+| `BenchDiagramLayout200Nodes` | `564.8 us`（`194.7 KB`，`699 allocs`） | **`259.8 us`** | **`-54.0%`**（`2.17×`） | — | **`148.4 KB`，`604 allocs`** |
+| `BenchDiagramExportSvg` | `3.7 ms`（`1.7 MB`，`8,900 allocs`） | **`2.2 ms`** | **`-41.3%`**（`1.70×`） | **`34.0 MB/s`** | **`231.5 KB`，`11 allocs`**（分配减少 `809×`） |
 
 ## 许可证
 

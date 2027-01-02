@@ -1,31 +1,40 @@
-//! Mermaid (`flowchart TD/LR`) and Graphviz DOT (`digraph`) parsers and exporters.
+//! Mermaid (`flowchart TD/LR`) and Graphviz DOT (`digraph`) exporters and `DiagramExporter` adapters.
 
 import bytes
-import std.strings
 
-fun SanitizeId(raw: String) -> String {
+fun AppendSanitizedId(sb: StringBuilder, raw: String) {
 	let bs = raw.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+	let n = bs.Len()
+	if n == 0 {
+		sb.AppendByte(b'n')
+		return
+	}
+	var chunkStart: I64 = 0
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
-		if ok {
-			sb.AppendByte(b)
-		} else {
+		if !ok {
+			if i > chunkStart {
+				sb.AppendSlice(bs[chunkStart..i])
+			}
 			sb.AppendByte(b'_')
+			chunkStart = i + 1
 		}
 		i += 1
 	}
-	let s = sb.Build()
-	if s.Len() == 0 { "n" } else { s }
+	if chunkStart == 0 {
+		sb.Append(raw)
+	} else if chunkStart < n {
+		sb.AppendSlice(bs[chunkStart..n])
+	}
 }
 
-fun EscapeMermaidLabel(s: String) -> String {
+fun AppendMermaidEscaped(sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
 		if b == b'"' {
 			sb.Append("#quot;")
@@ -40,45 +49,103 @@ fun EscapeMermaidLabel(s: String) -> String {
 		}
 		i += 1
 	}
-	sb.Build()
 }
 
-fun EscapeDotString(s: String) -> String {
+fun AppendDotEscaped(sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
+	let n = bs.Len()
+	var chunkStart: I64 = 0
 	var i: I64 = 0
-	for i < bs.Len() {
+	for i < n {
 		let b = bs[i]
-		if b == b'\\' {
-			sb.Append(#"\\"#)
-		} else if b == b'"' {
-			sb.Append(#"\""#)
-		} else if b == b'\n' {
-			sb.Append("\\n")
-		} else if b != b'\r' {
-			sb.AppendByte(b)
+		if b == b'\\' || b == b'"' || b == b'\n' || b == b'\r' {
+			if i > chunkStart {
+				sb.AppendSlice(bs[chunkStart..i])
+			}
+			if b == b'\\' {
+				sb.Append(#"\\"#)
+			} else if b == b'"' {
+				sb.Append(#"\""#)
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			}
+			chunkStart = i + 1
 		}
 		i += 1
 	}
-	sb.Build()
+	if chunkStart == 0 {
+		sb.Append(s)
+	} else if chunkStart < n {
+		sb.AppendSlice(bs[chunkStart..n])
+	}
 }
 
-fun FormatMermaidNode(n: DiagramNode) -> String {
-	let id = SanitizeId(n.id)
-	let lbl = EscapeMermaidLabel(n.label)
+fun AppendMermaidNode(sb: StringBuilder, n: DiagramNode, indent: String) {
+	sb.Append(indent)
+	AppendSanitizedId(sb, n.id)
 	match n.shape {
-		.Rectangle => id + "[\"" + lbl + "\"]"
-		.RoundedRect => id + "(\"" + lbl + "\")"
-		.Diamond => id + "{\"" + lbl + "\"}"
-		.Circle => id + "((\"" + lbl + "\"))"
-		.Cylinder => id + "[(\"" + lbl + "\")]"
-		.Stadium => id + "([\"" + lbl + "\"])"
+		.Rectangle => {
+			sb.Append("[\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\"]\n")
+		}
+		.RoundedRect => {
+			sb.Append("(\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\")\n")
+		}
+		.Diamond => {
+			sb.Append("{\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\"}\n")
+		}
+		.Circle => {
+			sb.Append("((\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\"))\n")
+		}
+		.Cylinder => {
+			sb.Append("[(\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\")]\n")
+		}
+		.Stadium => {
+			sb.Append("([\"")
+			AppendMermaidEscaped(sb, n.label)
+			sb.Append("\"])\n")
+		}
 	}
+}
+
+fun AppendMermaidGroup(sb: StringBuilder, grp: DiagramGroup, nodesSl: Slice[DiagramNode], emitted: Map[String, Bool]) {
+	sb.Append("  subgraph ")
+	AppendSanitizedId(sb, grp.id)
+	sb.Append(" [\"")
+	AppendMermaidEscaped(sb, grp.title)
+	sb.Append("\"]\n")
+	var ni: I64 = 0
+	for ni < nodesSl.Len() {
+		let n = nodesSl[ni]
+		let inGroup = match n.groupId {
+			.Some(ngid) => ngid == grp.id
+			.None => false
+		}
+		if inGroup {
+			AppendMermaidNode(sb, n, "    ")
+			emitted.Set(n.id, true)
+		}
+		ni += 1
+	}
+	sb.Append("  end\n")
 }
 
 /// Serializes `graph` into deterministic Mermaid `flowchart TD` / `flowchart LR` syntax.
 pub fun ExportMermaid(graph: DiagramGraph, dir: LayoutDirection) -> String {
-	let sb = StringBuilder.WithCapacity(512)
+	let groupsSl = graph.groups.AsSlice()
+	let nodesSl = graph.nodes.AsSlice()
+	let edgesSl = graph.edges.AsSlice()
+	let estCap = 64 + nodesSl.Len() * 48 + edgesSl.Len() * 40 + groupsSl.Len() * 48
+	let sb = StringBuilder.WithCapacity(estCap)
 	let dirTok = match dir {
 		.LeftToRight => "LR"
 		.TopToBottom => "TD"
@@ -87,48 +154,34 @@ pub fun ExportMermaid(graph: DiagramGraph, dir: LayoutDirection) -> String {
 	sb.Append(dirTok)
 	sb.Append("\n")
 
-	let emitted: Map[String, Bool] = [:]
-	var gi: I64 = 0
-	for gi < graph.groups.Len() {
-		let grp = graph.groups[gi]
-		sb.Append("  subgraph ")
-		sb.Append(SanitizeId(grp.id))
-		sb.Append(" [\"")
-		sb.Append(EscapeMermaidLabel(grp.title))
-		sb.Append("\"]\n")
+	if groupsSl.Len() > 0 {
+		let emitted: Map[String, Bool] = [:]
+		var gi: I64 = 0
+		for gi < groupsSl.Len() {
+			AppendMermaidGroup(sb, groupsSl[gi], nodesSl, emitted)
+			gi += 1
+		}
 		var ni: I64 = 0
-		for ni < graph.nodes.Len() {
-			let n = graph.nodes[ni]
-			if let .Some(ngid) = n.groupId {
-				if ngid == grp.id {
-					sb.Append("    ")
-					sb.Append(FormatMermaidNode(n))
-					sb.Append("\n")
-					emitted.Set(n.id, true)
-				}
+		for ni < nodesSl.Len() {
+			let n = nodesSl[ni]
+			if !emitted.Has(n.id) {
+				AppendMermaidNode(sb, n, "  ")
 			}
 			ni += 1
 		}
-		sb.Append("  end\n")
-		gi += 1
-	}
-
-	var ni: I64 = 0
-	for ni < graph.nodes.Len() {
-		let n = graph.nodes[ni]
-		if !emitted.Has(n.id) {
-			sb.Append("  ")
-			sb.Append(FormatMermaidNode(n))
-			sb.Append("\n")
+	} else {
+		var ni: I64 = 0
+		for ni < nodesSl.Len() {
+			AppendMermaidNode(sb, nodesSl[ni], "  ")
+			ni += 1
 		}
-		ni += 1
 	}
 
 	var ei: I64 = 0
-	for ei < graph.edges.Len() {
-		let e = graph.edges[ei]
+	for ei < edgesSl.Len() {
+		let e = edgesSl[ei]
 		sb.Append("  ")
-		sb.Append(SanitizeId(e.fromNode))
+		AppendSanitizedId(sb, e.fromNode)
 		if e.dashed {
 			sb.Append(" -.->")
 		} else {
@@ -136,99 +189,15 @@ pub fun ExportMermaid(graph: DiagramGraph, dir: LayoutDirection) -> String {
 		}
 		if e.label.Len() > 0 {
 			sb.Append("|\"")
-			sb.Append(EscapeMermaidLabel(e.label))
+			AppendMermaidEscaped(sb, e.label)
 			sb.Append("\"| ")
 		} else {
 			sb.AppendByte(b' ')
 		}
-		sb.Append(SanitizeId(e.toNode))
+		AppendSanitizedId(sb, e.toNode)
 		sb.Append("\n")
 		ei += 1
 	}
-	sb.Build()
-}
-
-/// Serializes `graph` into deterministic Graphviz DOT `digraph` syntax.
-pub fun ExportDot(graph: DiagramGraph, dir: LayoutDirection) -> String {
-	let sb = StringBuilder.WithCapacity(512)
-	let rankdir = match dir {
-		.LeftToRight => "LR"
-		.TopToBottom => "TB"
-	}
-	let name = if graph.title.Len() > 0 {
-		graph.title
-	} else {
-		"Diagram"
-	}
-	sb.Append("digraph \"")
-	sb.Append(EscapeDotString(name))
-	sb.Append("\" {\n")
-	sb.Append("  rankdir=")
-	sb.Append(rankdir)
-	sb.Append(";\n")
-
-	let emitted: Map[String, Bool] = [:]
-	var gi: I64 = 0
-	for gi < graph.groups.Len() {
-		let grp = graph.groups[gi]
-		sb.Append("  subgraph cluster_")
-		sb.Append(SanitizeId(grp.id))
-		sb.Append(" {\n    label=\"")
-		sb.Append(EscapeDotString(grp.title))
-		sb.Append("\";\n")
-		var ni: I64 = 0
-		for ni < graph.nodes.Len() {
-			let n = graph.nodes[ni]
-			if let .Some(ngid) = n.groupId {
-				if ngid == grp.id {
-					AppendDotNode(sb, n, "    ")
-					emitted.Set(n.id, true)
-				}
-			}
-			ni += 1
-		}
-		sb.Append("  }\n")
-		gi += 1
-	}
-
-	var ni: I64 = 0
-	for ni < graph.nodes.Len() {
-		let n = graph.nodes[ni]
-		if !emitted.Has(n.id) {
-			AppendDotNode(sb, n, "  ")
-		}
-		ni += 1
-	}
-
-	var ei: I64 = 0
-	for ei < graph.edges.Len() {
-		let e = graph.edges[ei]
-		sb.Append("  \"")
-		sb.Append(EscapeDotString(e.fromNode))
-		sb.Append(#"" -> ""#)
-		sb.Append(EscapeDotString(e.toNode))
-		sb.Append("\"")
-		if e.label.Len() > 0 || e.dashed {
-			sb.Append(" [")
-			var first = true
-			if e.label.Len() > 0 {
-				sb.Append("label=\"")
-				sb.Append(EscapeDotString(e.label))
-				sb.Append("\"")
-				first = false
-			}
-			if e.dashed {
-				if !first {
-					sb.Append(", ")
-				}
-				sb.Append("style=dashed")
-			}
-			sb.Append("]")
-		}
-		sb.Append(";\n")
-		ei += 1
-	}
-	sb.Append("}\n")
 	sb.Build()
 }
 
@@ -242,10 +211,10 @@ fun AppendDotNode(sb: StringBuilder, n: DiagramNode, indent: String) {
 		.Stadium => "stadium"
 	}
 	sb.Append(indent)
-	sb.Append("\"")
-	sb.Append(EscapeDotString(n.id))
+	sb.AppendByte(b'"')
+	AppendDotEscaped(sb, n.id)
 	sb.Append(#"" [label=""#)
-	sb.Append(EscapeDotString(n.label))
+	AppendDotEscaped(sb, n.label)
 	sb.Append("\", shape=")
 	sb.Append(shapeName)
 	match n.shape {
@@ -253,6 +222,105 @@ fun AppendDotNode(sb: StringBuilder, n: DiagramNode, indent: String) {
 		_ => {}
 	}
 	sb.Append("];\n")
+}
+
+fun AppendDotGroup(sb: StringBuilder, grp: DiagramGroup, nodesSl: Slice[DiagramNode], emitted: Map[String, Bool]) {
+	sb.Append("  subgraph cluster_")
+	AppendSanitizedId(sb, grp.id)
+	sb.Append(" {\n    label=\"")
+	AppendDotEscaped(sb, grp.title)
+	sb.Append("\";\n")
+	var ni: I64 = 0
+	for ni < nodesSl.Len() {
+		let n = nodesSl[ni]
+		let inGroup = match n.groupId {
+			.Some(ngid) => ngid == grp.id
+			.None => false
+		}
+		if inGroup {
+			AppendDotNode(sb, n, "    ")
+			emitted.Set(n.id, true)
+		}
+		ni += 1
+	}
+	sb.Append("  }\n")
+}
+
+fun AppendDotEdge(sb: StringBuilder, e: DiagramEdge) {
+	sb.Append("  \"")
+	AppendDotEscaped(sb, e.fromNode)
+	sb.Append(#"" -> ""#)
+	AppendDotEscaped(sb, e.toNode)
+	sb.AppendByte(b'"')
+	if e.label.Len() > 0 || e.dashed {
+		sb.Append(" [")
+		if e.label.Len() > 0 {
+			sb.Append("label=\"")
+			AppendDotEscaped(sb, e.label)
+			sb.AppendByte(b'"')
+			if e.dashed {
+				sb.Append(", style=dashed")
+			}
+		} else {
+			sb.Append("style=dashed")
+		}
+		sb.AppendByte(b']')
+	}
+	sb.Append(";\n")
+}
+
+/// Serializes `graph` into deterministic Graphviz DOT `digraph` syntax.
+pub fun ExportDot(graph: DiagramGraph, dir: LayoutDirection) -> String {
+	let groupsSl = graph.groups.AsSlice()
+	let nodesSl = graph.nodes.AsSlice()
+	let edgesSl = graph.edges.AsSlice()
+	let estCap = 96 + nodesSl.Len() * 64 + edgesSl.Len() * 48 + groupsSl.Len() * 64
+	let sb = StringBuilder.WithCapacity(estCap)
+	let rankdir = match dir {
+		.LeftToRight => "LR"
+		.TopToBottom => "TB"
+	}
+	let name = if graph.title.Len() > 0 {
+		graph.title
+	} else {
+		"Diagram"
+	}
+	sb.Append("digraph \"")
+	AppendDotEscaped(sb, name)
+	sb.Append("\" {\n  rankdir=")
+	sb.Append(rankdir)
+	sb.Append(";\n")
+
+	if groupsSl.Len() > 0 {
+		let emitted: Map[String, Bool] = [:]
+		var gi: I64 = 0
+		for gi < groupsSl.Len() {
+			AppendDotGroup(sb, groupsSl[gi], nodesSl, emitted)
+			gi += 1
+		}
+		var ni: I64 = 0
+		for ni < nodesSl.Len() {
+			let n = nodesSl[ni]
+			if !emitted.Has(n.id) {
+				AppendDotNode(sb, n, "  ")
+			}
+			ni += 1
+		}
+	} else {
+		var ni: I64 = 0
+		for ni < nodesSl.Len() {
+			AppendDotNode(sb, nodesSl[ni], "  ")
+			ni += 1
+		}
+	}
+
+	var ei: I64 = 0
+	for ei < edgesSl.Len() {
+		AppendDotEdge(sb, edgesSl[ei])
+		ei += 1
+	}
+	sb.Append("}\n")
+	sb.Build()
 }
 
 /// `DiagramExporter` emitting Mermaid flowchart text from a `DiagramLayout`.
@@ -312,7 +380,12 @@ def DotDiagramExporter: DiagramExporter {
 }
 
 fun LayoutToGraph(layout: DiagramLayout) -> DiagramGraph {
-	var g = DiagramGraph.New(layout.title)
+	var g = DiagramGraph{
+		title: layout.title
+		nodes: List[DiagramNode].WithCapacity(layout.nodes.Len())
+		edges: List[DiagramEdge].WithCapacity(layout.edges.Len())
+		groups: List[DiagramGroup].WithCapacity(layout.groups.Len())
+	}
 	var i: I64 = 0
 	for i < layout.groups.Len() {
 		g.AddGroup(layout.groups[i].group)
@@ -329,447 +402,4 @@ fun LayoutToGraph(layout: DiagramLayout) -> DiagramGraph {
 		i += 1
 	}
 	g
-}
-
-// --- Mermaid & DOT Parsers ---
-
-struct ParsedNodeToken {
-	id: String
-	label: String
-	shape: NodeShape
-	explicitLabel: Bool
-}
-
-fun StripOuterQuotes(s: String) -> String {
-	let t = s.Trim()
-	if t.Len() >= 2 && ((t.StartsWith("\"") && t.EndsWith("\"")) || (t.StartsWith("'") && t.EndsWith("'"))) {
-		return t.Slice(1, t.Len() - 1)
-	}
-	t
-}
-
-fun ParseMermaidNodeToken(raw: String) -> ParsedNodeToken {
-	let t = raw.Trim()
-	var cut: I64 = -1
-	var i: I64 = 0
-	for i < t.Len() {
-		let b = t.ByteAt(i)
-		if b == b'[' || b == b'(' || b == b'{' {
-			cut = i
-			break
-		}
-		i += 1
-	}
-	if cut <= 0 {
-		return ParsedNodeToken{
-			id: t
-			label: t
-			shape: .RoundedRect
-			explicitLabel: false
-		}
-	}
-	let id = t.Slice(0, cut).Trim()
-	let rest = t.Slice(cut, t.Len()).Trim()
-	var shape: NodeShape = .RoundedRect
-	var inner = rest
-	if rest.StartsWith("((") && rest.EndsWith("))") && rest.Len() >= 4 {
-		shape = .Circle
-		inner = rest.Slice(2, rest.Len() - 2)
-	} else if rest.StartsWith("([") && rest.EndsWith("])") && rest.Len() >= 4 {
-		shape = .Stadium
-		inner = rest.Slice(2, rest.Len() - 2)
-	} else if rest.StartsWith("[(") && rest.EndsWith(")]") && rest.Len() >= 4 {
-		shape = .Cylinder
-		inner = rest.Slice(2, rest.Len() - 2)
-	} else if rest.StartsWith("[") && rest.EndsWith("]") && rest.Len() >= 2 {
-		shape = .Rectangle
-		inner = rest.Slice(1, rest.Len() - 1)
-	} else if rest.StartsWith("(") && rest.EndsWith(")") && rest.Len() >= 2 {
-		shape = .RoundedRect
-		inner = rest.Slice(1, rest.Len() - 1)
-	} else if rest.StartsWith("{") && rest.EndsWith("}") && rest.Len() >= 2 {
-		shape = .Diamond
-		inner = rest.Slice(1, rest.Len() - 1)
-	}
-	let label = StripOuterQuotes(inner)
-	ParsedNodeToken{
-		id: id
-		label: if label.Len() > 0 { label } else { id }
-		shape: shape
-		explicitLabel: true
-	}
-}
-
-fun FindSubstring(hay: String, needle: String) -> I64 {
-	bytes.FindBytes(bytes.FromStringBytes(hay), bytes.FromStringBytes(needle))
-}
-
-fun UpsertNode(
-	var g: DiagramGraph,
-	nodeIdx: Map[String, I64],
-	tok: ParsedNodeToken,
-	curGroup: ?String,
-) -> Unit ! DiagramError {
-	if tok.id.Len() == 0 {
-		return .Ok(.())
-	}
-	if let .Some(idx) = nodeIdx.Get(tok.id) {
-		if tok.explicitLabel {
-			var existing = g.nodes[idx]
-			existing.label = tok.label
-			existing.shape = tok.shape
-			if existing.groupId.IsNone() && curGroup.IsSome() {
-				existing.groupId = curGroup
-			}
-			g.nodes[idx] = existing
-		}
-		return .Ok(.())
-	}
-	if g.nodes.Len() >= MAX_DIAGRAM_NODES {
-		return .Err(DiagramError.New(.LimitExceeded, "parsed node count exceeds MAX_DIAGRAM_NODES"))
-	}
-	var n = DiagramNode.New(tok.id, tok.label)
-	n.shape = tok.shape
-	n.groupId = curGroup
-	let newIdx = g.nodes.Len()
-	g.AddNode(n)
-	nodeIdx.Set(tok.id, newIdx)
-	.Ok(.())
-}
-
-/// Parses a Mermaid `flowchart` / `graph` specification into a validated `DiagramGraph`.
-pub fun ParseMermaid(input: String) -> DiagramGraph ! DiagramError {
-	var g = DiagramGraph.New("Mermaid")
-	let nodeIdx: Map[String, I64] = [:]
-	let groupIds: Map[String, Bool] = [:]
-	let groupStack: List[String] = []
-	var edgeSeq: I64 = 0
-
-	let lines = input.Split("\n")
-	var li: I64 = 0
-	for li < lines.Len() {
-		var line = lines[li].Trim()
-		if line.EndsWith(";") {
-			line = line.Slice(0, line.Len() - 1).Trim()
-		}
-		if line.Len() == 0 || line.StartsWith("%%") {
-			li += 1
-			continue
-		}
-		if line.StartsWith("flowchart ") || line.StartsWith("graph ") || line == "flowchart" || line == "graph" {
-			li += 1
-			continue
-		}
-		if line == "end" {
-			if groupStack.Len() > 0 {
-				_ = groupStack.Pop()
-			}
-			li += 1
-			continue
-		}
-		if line.StartsWith("subgraph ") {
-			let rest = line.Slice(9, line.Len()).Trim()
-			var gid = rest
-			var gtitle = rest
-			let brPos = FindSubstring(rest, "[")
-			if brPos > 0 && rest.EndsWith("]") {
-				gid = rest.Slice(0, brPos).Trim()
-				gtitle = StripOuterQuotes(rest.Slice(brPos + 1, rest.Len() - 1))
-			}
-			if gid.Len() > 0 && !groupIds.Has(gid) {
-				g.AddGroup(DiagramGroup.New(gid, gtitle))
-				groupIds.Set(gid, true)
-			}
-			if gid.Len() > 0 {
-				groupStack.Push(gid)
-			}
-			li += 1
-			continue
-		}
-
-		let curGroup: ?String = if groupStack.Len() > 0 {
-			.Some(groupStack[groupStack.Len() - 1])
-		} else {
-			.None
-		}
-
-		// Detect dashed `-.->` or solid `-->` edge
-		let dashPos = FindSubstring(line, "-.->")
-		let solidPos = FindSubstring(line, "-->")
-		var arrowPos: I64 = -1
-		var arrowLen: I64 = 0
-		var isDashed = false
-		if dashPos >= 0 && (solidPos < 0 || dashPos < solidPos) {
-			arrowPos = dashPos
-			arrowLen = 4
-			isDashed = true
-		} else if solidPos >= 0 {
-			arrowPos = solidPos
-			arrowLen = 3
-			isDashed = false
-		}
-
-		if arrowPos > 0 {
-			let lhsRaw = line.Slice(0, arrowPos).Trim()
-			var rhsRaw = line.Slice(arrowPos + arrowLen, line.Len()).Trim()
-			var edgeLabel = ""
-			// Support `A -->|Yes| B`
-			if rhsRaw.StartsWith("|") {
-				let afterBar = rhsRaw.Slice(1, rhsRaw.Len())
-				let endBar = FindSubstring(afterBar, "|")
-				if endBar >= 0 {
-					edgeLabel = StripOuterQuotes(afterBar.Slice(0, endBar))
-					rhsRaw = afterBar.Slice(endBar + 1, afterBar.Len()).Trim()
-				}
-			}
-			let fromTok = ParseMermaidNodeToken(lhsRaw)
-			let toTok = ParseMermaidNodeToken(rhsRaw)
-			try UpsertNode(var g, nodeIdx, fromTok, curGroup)
-			try UpsertNode(var g, nodeIdx, toTok, curGroup)
-			if fromTok.id.Len() > 0 && toTok.id.Len() > 0 {
-				if g.edges.Len() >= MAX_DIAGRAM_EDGES {
-					return .Err(DiagramError.New(.LimitExceeded, "parsed edge count exceeds MAX_DIAGRAM_EDGES"))
-				}
-				edgeSeq += 1
-				var e = DiagramEdge.New("e" + edgeSeq.ToString(), fromTok.id, toTok.id)
-				e.label = edgeLabel
-				e.dashed = isDashed
-				g.AddEdge(e)
-			}
-		} else {
-			let tok = ParseMermaidNodeToken(line)
-			try UpsertNode(var g, nodeIdx, tok, curGroup)
-		}
-		li += 1
-	}
-
-	try g.Validate()
-	.Ok(g)
-}
-
-fun ExtractDotAttr(attrBlock: String, key: String) -> ?String {
-	let target = key + "="
-	let pos = FindSubstring(attrBlock, target)
-	if pos < 0 {
-		return .None
-	}
-	let start = pos + target.Len()
-	if start >= attrBlock.Len() {
-		return .None
-	}
-	if attrBlock.ByteAt(start) == b'"' {
-		let sb = StringBuilder.New()
-		var i = start + 1
-		for i < attrBlock.Len() {
-			let b = attrBlock.ByteAt(i)
-			if b == b'\\' && i + 1 < attrBlock.Len() {
-				let nxt = attrBlock.ByteAt(i + 1)
-				if nxt == b'n' {
-					sb.AppendByte(b'\n')
-				} else {
-					sb.AppendByte(nxt)
-				}
-				i += 2
-			} else if b == b'"' {
-				break
-			} else {
-				sb.AppendByte(b)
-				i += 1
-			}
-		}
-		return .Some(sb.Build())
-	}
-	var end = start
-	for end < attrBlock.Len() {
-		let b = attrBlock.ByteAt(end)
-		if b == b',' || b == b';' || b == b']' || b == b' ' {
-			break
-		}
-		end += 1
-	}
-	.Some(attrBlock.Slice(start, end))
-}
-
-fun DotShapeFromName(name: String, style: String) -> NodeShape {
-	if name == "diamond" {
-		.Diamond
-	} else if name == "circle" {
-		.Circle
-	} else if name == "cylinder" {
-		.Cylinder
-	} else if name == "stadium" {
-		.Stadium
-	} else if name == "box" && !style.Contains("rounded") {
-		.Rectangle
-	} else {
-		.RoundedRect
-	}
-}
-
-/// Parses a Graphviz DOT `digraph` specification into a validated `DiagramGraph`.
-pub fun ParseDot(input: String) -> DiagramGraph ! DiagramError {
-	var g = DiagramGraph.New("DOT")
-	let nodeIdx: Map[String, I64] = [:]
-	let groupIds: Map[String, Bool] = [:]
-	let groupStack: List[String] = []
-	var edgeSeq: I64 = 0
-
-	let lines = input.Split("\n")
-	var li: I64 = 0
-	for li < lines.Len() {
-		var line = lines[li].Trim()
-		if line.Len() == 0 || line.StartsWith("//") || line.StartsWith("#") {
-			li += 1
-			continue
-		}
-		if line.StartsWith("digraph ") || line.StartsWith("graph ") {
-			let q1 = FindSubstring(line, "\"")
-			if q1 >= 0 {
-				let rest = line.Slice(q1 + 1, line.Len())
-				let q2 = FindSubstring(rest, "\"")
-				if q2 > 0 {
-					g.title = rest.Slice(0, q2)
-				}
-			}
-			li += 1
-			continue
-		}
-		if line.StartsWith("rankdir") || line.StartsWith("node ") || line.StartsWith("edge ") {
-			li += 1
-			continue
-		}
-		if line.StartsWith("subgraph ") {
-			var rest = line.Slice(9, line.Len()).Trim()
-			let brace = FindSubstring(rest, "{")
-			if brace >= 0 {
-				rest = rest.Slice(0, brace).Trim()
-			}
-			let gid = if rest.StartsWith("cluster_") {
-				rest.Slice(8, rest.Len())
-			} else {
-				rest
-			}
-			if gid.Len() > 0 && !groupIds.Has(gid) {
-				g.AddGroup(DiagramGroup.New(gid, gid))
-				groupIds.Set(gid, true)
-			}
-			if gid.Len() > 0 {
-				groupStack.Push(gid)
-			}
-			li += 1
-			continue
-		}
-		if line == "}" {
-			if groupStack.Len() > 0 {
-				_ = groupStack.Pop()
-			}
-			li += 1
-			continue
-		}
-		if line.StartsWith("label=") && groupStack.Len() > 0 {
-			if let .Some(lbl) = ExtractDotAttr(line, "label") {
-				let curGid = groupStack[groupStack.Len() - 1]
-				var gi: I64 = 0
-				for gi < g.groups.Len() {
-					if g.groups[gi].id == curGid {
-						var grp = g.groups[gi]
-						grp.title = lbl
-						g.groups[gi] = grp
-						break
-					}
-					gi += 1
-				}
-			}
-			li += 1
-			continue
-		}
-
-		if line.EndsWith(";") {
-			line = line.Slice(0, line.Len() - 1).Trim()
-		}
-		var attrBlock = ""
-		var stmt = line
-		let brPos = FindSubstring(line, "[")
-		if brPos >= 0 && line.EndsWith("]") {
-			stmt = line.Slice(0, brPos).Trim()
-			attrBlock = line.Slice(brPos + 1, line.Len() - 1)
-		}
-
-		let curGroup: ?String = if groupStack.Len() > 0 {
-			.Some(groupStack[groupStack.Len() - 1])
-		} else {
-			.None
-		}
-
-		let arrowPos = FindSubstring(stmt, "->")
-		if arrowPos > 0 {
-			let fromId = StripOuterQuotes(stmt.Slice(0, arrowPos))
-			let toId = StripOuterQuotes(stmt.Slice(arrowPos + 2, stmt.Len()))
-			try UpsertNode(
-				var g,
-				nodeIdx,
-				ParsedNodeToken{
-					id: fromId
-					label: fromId
-					shape: .RoundedRect
-					explicitLabel: false
-				},
-				curGroup,
-			)
-			try UpsertNode(
-				var g,
-				nodeIdx,
-				ParsedNodeToken{
-					id: toId
-					label: toId
-					shape: .RoundedRect
-					explicitLabel: false
-				},
-				curGroup,
-			)
-			if fromId.Len() > 0 && toId.Len() > 0 {
-				if g.edges.Len() >= MAX_DIAGRAM_EDGES {
-					return .Err(DiagramError.New(.LimitExceeded, "parsed edge count exceeds MAX_DIAGRAM_EDGES"))
-				}
-				edgeSeq += 1
-				var e = DiagramEdge.New("dot-" + edgeSeq.ToString(), fromId, toId)
-				if let .Some(lbl) = ExtractDotAttr(attrBlock, "label") {
-					e.label = lbl
-				}
-				if let .Some(st) = ExtractDotAttr(attrBlock, "style") {
-					e.dashed = st.Contains("dashed")
-				}
-				g.AddEdge(e)
-			}
-		} else if stmt.Len() > 0 {
-			let id = StripOuterQuotes(stmt)
-			let lbl = match ExtractDotAttr(attrBlock, "label") {
-				.Some(v) => v
-				.None => id
-			}
-			let sh = match ExtractDotAttr(attrBlock, "shape") {
-				.Some(v) => v
-				.None => ""
-			}
-			let st = match ExtractDotAttr(attrBlock, "style") {
-				.Some(v) => v
-				.None => ""
-			}
-			try UpsertNode(
-				var g,
-				nodeIdx,
-				ParsedNodeToken{
-					id: id
-					label: lbl
-					shape: DotShapeFromName(sh, st)
-					explicitLabel: true
-				},
-				curGroup,
-			)
-		}
-		li += 1
-	}
-
-	try g.Validate()
-	.Ok(g)
 }

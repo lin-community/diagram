@@ -1,0 +1,226 @@
+//! Graphviz DOT (`digraph`) text parser.
+
+import std.strings
+
+fun ExtractDotAttr(attrBlock: String, key: String) -> ?String {
+	let target = key + "="
+	let pos = FindSubstring(attrBlock, target)
+	if pos < 0 {
+		return .None
+	}
+	let start = pos + target.Len()
+	if start >= attrBlock.Len() {
+		return .None
+	}
+	if attrBlock.ByteAt(start) == b'"' {
+		let sb = StringBuilder.New()
+		var i = start + 1
+		for i < attrBlock.Len() {
+			let b = attrBlock.ByteAt(i)
+			if b == b'\\' && i + 1 < attrBlock.Len() {
+				let nxt = attrBlock.ByteAt(i + 1)
+				sb.AppendByte(if nxt == b'n' { b'\n' } else { nxt })
+				i += 2
+			} else if b == b'"' {
+				break
+			} else {
+				sb.AppendByte(b)
+				i += 1
+			}
+		}
+		return .Some(sb.Build())
+	}
+	var end = start
+	for end < attrBlock.Len() {
+		let b = attrBlock.ByteAt(end)
+		if b == b',' || b == b';' || b == b']' || b == b' ' {
+			break
+		}
+		end += 1
+	}
+	.Some(attrBlock.Slice(start, end))
+}
+
+fun DotShapeFromName(name: String, style: String) -> NodeShape {
+	if name == "diamond" {
+		.Diamond
+	} else if name == "circle" {
+		.Circle
+	} else if name == "cylinder" {
+		.Cylinder
+	} else if name == "stadium" {
+		.Stadium
+	} else if name == "box" && !style.Contains("rounded") {
+		.Rectangle
+	} else {
+		.RoundedRect
+	}
+}
+
+fun UpdateDotGroupTitle(var g: DiagramGraph, curGid: String, lbl: String) {
+	var gi: I64 = 0
+	for gi < g.groups.Len() {
+		if g.groups[gi].id == curGid {
+			var grp = g.groups[gi]
+			grp.title = lbl
+			g.groups[gi] = grp
+			return
+		}
+		gi += 1
+	}
+}
+
+fun ParseDotSubgraph(var g: DiagramGraph, groupIds: Map[String, Bool], groupStack: List[String], line: String) {
+	var rest = line.Slice(9, line.Len()).Trim()
+	let brace = FindSubstring(rest, "{")
+	if brace >= 0 {
+		rest = rest.Slice(0, brace).Trim()
+	}
+	let gid = if rest.StartsWith("cluster_") {
+		rest.Slice(8, rest.Len())
+	} else {
+		rest
+	}
+	if gid.Len() > 0 && !groupIds.Has(gid) {
+		g.AddGroup(DiagramGroup.New(gid, gid))
+		groupIds.Set(gid, true)
+	}
+	if gid.Len() > 0 {
+		groupStack.Push(gid)
+	}
+}
+
+fun ParseDotStmt(
+	var g: DiagramGraph,
+	nodeIdx: Map[String, I64],
+	curGroup: ?String,
+	rawLine: String,
+	var edgeSeq: I64,
+) -> Unit ! DiagramError {
+	let line = if rawLine.EndsWith(";") {
+		rawLine.Slice(0, rawLine.Len() - 1).Trim()
+	} else {
+		rawLine
+	}
+	var attrBlock = ""
+	var stmt = line
+	let brPos = FindSubstring(line, "[")
+	if brPos >= 0 && line.EndsWith("]") {
+		stmt = line.Slice(0, brPos).Trim()
+		attrBlock = line.Slice(brPos + 1, line.Len() - 1)
+	}
+
+	let arrowPos = FindSubstring(stmt, "->")
+	if arrowPos > 0 {
+		let fromId = StripOuterQuotes(stmt.Slice(0, arrowPos))
+		let toId = StripOuterQuotes(stmt.Slice(arrowPos + 2, stmt.Len()))
+		let fromTok = ParsedNodeToken{
+			id: fromId
+			label: fromId
+			shape: .RoundedRect
+			explicitLabel: false
+		}
+		let toTok = ParsedNodeToken{
+			id: toId
+			label: toId
+			shape: .RoundedRect
+			explicitLabel: false
+		}
+		try UpsertNode(var g, nodeIdx, fromTok, curGroup)
+		try UpsertNode(var g, nodeIdx, toTok, curGroup)
+		if fromId.Len() == 0 || toId.Len() == 0 {
+			return .Ok(.())
+		}
+		if g.edges.Len() >= MAX_DIAGRAM_EDGES {
+			return .Err(DiagramError.New(.LimitExceeded, "parsed edge count exceeds MAX_DIAGRAM_EDGES"))
+		}
+		edgeSeq += 1
+		var e = DiagramEdge.New("dot-" + edgeSeq.ToString(), fromId, toId)
+		if let .Some(lbl) = ExtractDotAttr(attrBlock, "label") {
+			e.label = lbl
+		}
+		if let .Some(st) = ExtractDotAttr(attrBlock, "style") {
+			e.dashed = st.Contains("dashed")
+		}
+		g.AddEdge(e)
+		return .Ok(.())
+	}
+	if stmt.Len() > 0 {
+		let id = StripOuterQuotes(stmt)
+		let lbl = ExtractDotAttr(attrBlock, "label") ?? id
+		let sh = ExtractDotAttr(attrBlock, "shape") ?? ""
+		let st = ExtractDotAttr(attrBlock, "style") ?? ""
+		let tok = ParsedNodeToken{
+			id: id
+			label: lbl
+			shape: DotShapeFromName(sh, st)
+			explicitLabel: true
+		}
+		try UpsertNode(var g, nodeIdx, tok, curGroup)
+	}
+	.Ok(.())
+}
+
+fun ExtractDotTitle(line: String) -> ?String {
+	let q1 = FindSubstring(line, "\"")
+	if q1 < 0 {
+		return .None
+	}
+	let rest = line.Slice(q1 + 1, line.Len())
+	let q2 = FindSubstring(rest, "\"")
+	if q2 > 0 {
+		return .Some(rest.Slice(0, q2))
+	}
+	.None
+}
+
+/// Parses a Graphviz DOT `digraph` specification into a validated `DiagramGraph`.
+pub fun ParseDot(input: String) -> DiagramGraph ! DiagramError {
+	var g = DiagramGraph.New("DOT")
+	let nodeIdx: Map[String, I64] = [:]
+	let groupIds: Map[String, Bool] = [:]
+	let groupStack: List[String] = []
+	var edgeSeq: I64 = 0
+
+	let lines = input.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		let line = lines[li].Trim()
+		li += 1
+		if line.Len() == 0 || line.StartsWith("//") || line.StartsWith("#") ||
+				line.StartsWith("rankdir") || line.StartsWith("node ") || line.StartsWith("edge ") {
+			continue
+		}
+		if line.StartsWith("digraph ") || line.StartsWith("graph ") {
+			if let .Some(t) = ExtractDotTitle(line) {
+				g.title = t
+			}
+			continue
+		}
+		if line.StartsWith("subgraph ") {
+			ParseDotSubgraph(var g, groupIds, groupStack, line)
+			continue
+		}
+		if line == "}" {
+			if groupStack.Len() > 0 {
+				_ = groupStack.Pop()
+			}
+			continue
+		}
+		if line.StartsWith("label=") && groupStack.Len() > 0 {
+			if let .Some(lbl) = ExtractDotAttr(line, "label") {
+				UpdateDotGroupTitle(var g, groupStack[groupStack.Len() - 1], lbl)
+			}
+			continue
+		}
+		let curGroup: ?String = if groupStack.Len() > 0 {
+			.Some(groupStack[groupStack.Len() - 1])
+		} else {
+			.None
+		}
+		try ParseDotStmt(var g, nodeIdx, curGroup, line, var edgeSeq)
+	}
+
+	try g.Validate()
+	.Ok(g)
+}

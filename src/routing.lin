@@ -1,225 +1,359 @@
-//! Orthogonal edge routing with bounding-box obstacle avoidance and interactive
-//! hit-testing (`HitTestNode`, `HitTestEdge`, `HitTestGroup`).
+//! Orthogonal edge routing with bounding-box obstacle avoidance.
+//! Uses stack-allocated `Poly6` polylines and per-layer AABB pruning (`src/routing_geom.lin`).
 
-import core.math
-
-@Inline
-@NoGC
-fun AbsF64(v: F64) -> F64 {
-	if v < 0.0 { -v } else { v }
-}
-
-@Inline
-@NoGC
-fun MinF64(a: F64, b: F64) -> F64 {
-	if a < b { a } else { b }
-}
-
-@Inline
-@NoGC
-fun MaxF64(a: F64, b: F64) -> F64 {
-	if a > b { a } else { b }
-}
-
-@Inline
-@NoGC
-fun ClampF64(v: F64, lo: F64, hi: F64) -> F64 {
-	if v < lo {
-		lo
-	} else if v > hi {
-		hi
-	} else {
-		v
-	}
-}
-
-/// Resolves an anchor point on `rect`, honoring any named `NodePort` or falling back to `defaultSide`.
-fun ResolvePortAnchor(rect: Rect2D, ports: Slice[NodePort], portId: ?String, defaultSide: PortSide) -> Point2D {
-	var side = defaultSide
-	var offset = 0.5
-	if let .Some(pid) = portId {
-		var i: I64 = 0
-		for i < ports.Len() {
-			if ports[i].id == pid {
-				side = ports[i].side
-				offset = ClampF64(ports[i].offset, 0.05, 0.95)
-				break
-			}
-			i += 1
-		}
-	}
-	match side {
-		.North => Point2D.New(rect.x + rect.width * offset, rect.y)
-		.South => Point2D.New(rect.x + rect.width * offset, rect.y + rect.height)
-		.West => Point2D.New(rect.x, rect.y + rect.height * offset)
-		.East => Point2D.New(rect.x + rect.width, rect.y + rect.height * offset)
-	}
-}
-
-/// Returns `true` if axis-aligned segment `(a, b)` intersects interior of inflated box `rect`.
-@NoGC
-fun SegmentHitsBox(a: Point2D, b: Point2D, rect: Rect2D, clearance: F64) -> Bool {
-	let rx0 = rect.x - clearance
-	let ry0 = rect.y - clearance
-	let rx1 = rect.x + rect.width + clearance
-	let ry1 = rect.y + rect.height + clearance
-	let sx0 = MinF64(a.x, b.x)
-	let sx1 = MaxF64(a.x, b.x)
-	let sy0 = MinF64(a.y, b.y)
-	let sy1 = MaxF64(a.y, b.y)
-	sx1 > rx0 && sx0 < rx1 && sy1 > ry0 && sy0 < ry1
-}
-
-/// Stack-allocated simplified orthogonal polyline (max 6 points) avoiding intermediate `List[Point2D]` churn.
-struct Poly6 {
-	pts: Array[Point2D, 6]
-	len: I64
-}
-
-@NoGC
-fun SimplifyPoly6(raw: Array[Point2D, 6], rawLen: I64) -> Poly6 {
-	var dedup: Array[Point2D, 6] = [
-		Point2D{ x: 0.0; y: 0.0 },
-		Point2D{ x: 0.0; y: 0.0 },
-		Point2D{ x: 0.0; y: 0.0 },
-		Point2D{ x: 0.0; y: 0.0 },
-		Point2D{ x: 0.0; y: 0.0 },
-		Point2D{ x: 0.0; y: 0.0 },
-	]
-	if rawLen <= 0 {
-		return Poly6{ pts: dedup; len: 0 }
-	}
-	dedup[0] = raw[0]
-	var dLen: I64 = 1
-	var i: I64 = 1
-	for i < rawLen {
-		let prev = dedup[dLen - 1]
-		let cur = raw[i]
-		if AbsF64(cur.x - prev.x) > 0.01 || AbsF64(cur.y - prev.y) > 0.01 {
-			dedup[dLen] = cur
-			dLen += 1
-		}
-		i += 1
-	}
-	if dLen <= 2 {
-		return Poly6{ pts: dedup; len: dLen }
-	}
-	var out: Array[Point2D, 6] = dedup
-	out[0] = dedup[0]
-	var oLen: I64 = 1
-	i = 1
-	for i + 1 < dLen {
-		let a = out[oLen - 1]
-		let b = dedup[i]
-		let c = dedup[i + 1]
-		let sameX = AbsF64(a.x - b.x) < 0.01 && AbsF64(b.x - c.x) < 0.01
-		let sameY = AbsF64(a.y - b.y) < 0.01 && AbsF64(b.y - c.y) < 0.01
-		if !sameX && !sameY {
-			out[oLen] = b
-			oLen += 1
-		}
-		i += 1
-	}
-	out[oLen] = dedup[dLen - 1]
-	oLen += 1
-	Poly6{ pts: out; len: oLen }
-}
-
-/// Per-layer axis-aligned bounding box + CSR slice range for exact O(layers) obstacle pruning.
-struct LayerBox {
-	minX: F64
-	minY: F64
+struct GlobalExtent {
 	maxX: F64
 	maxY: F64
-	start: I64
-	end: I64
 }
 
-/// Checks if any segment in stack `poly` intersects any non-endpoint compact node `Rect2D`,
-/// pruning whole layers whose exact bounding box does not overlap the segment.
+struct XSpan {
+	minX: F64
+	maxX: F64
+}
+
+struct RouteCtx {
+	nodesSl: Slice[NodeLayout]
+	rectsSl: Slice[Rect2D]
+	layerOfSl: Slice[I64]
+	layerBoxesSl: Slice[LayerBox]
+	layerNodesSl: Slice[I64]
+	globalMaxX: F64
+	globalMaxY: F64
+	clear: F64
+	monotonicLayers: Bool
+}
+
 @NoGC
-fun Poly6HitsAnyObstacle(
-	poly: Poly6,
-	rects: Slice[Rect2D],
-	layerBoxes: Slice[LayerBox],
-	layerNodes: Slice[I64],
-	fromIdx: I64,
-	toIdx: I64,
-	clearance: F64,
-) -> Bool {
-	let nLayers = layerBoxes.Len()
-	let pLen = poly.len
-	var si: I64 = 0
-	for si + 1 < pLen {
-		let a = poly.pts[si]
-		let b = poly.pts[si + 1]
-		let sx0 = MinF64(a.x, b.x)
-		let sx1 = MaxF64(a.x, b.x)
-		let sy0 = MinF64(a.y, b.y)
-		let sy1 = MaxF64(a.y, b.y)
-		var li: I64 = 0
-		for li < nLayers {
-			let lb = layerBoxes[li]
-			if sy1 > lb.minY - clearance && sy0 < lb.maxY + clearance &&
-					sx1 > lb.minX - clearance && sx0 < lb.maxX + clearance {
-				var k = lb.start
-				for k < lb.end {
-					let ni = layerNodes[k]
-					if ni != fromIdx && ni != toIdx {
-						let r = rects[ni]
-						if sy1 > r.y - clearance && sy0 < r.y + r.height + clearance &&
-								sx1 > r.x - clearance && sx0 < r.x + r.width + clearance {
-							return true
-						}
-					}
-					k += 1
-				}
+fun BuildDirectTBPoly(pStart: Point2D, pEnd: Point2D) -> Poly6 {
+	let zPt = Point2D{ x: 0.0; y: 0.0 }
+	if AbsF64(pStart.x - pEnd.x) < 0.01 {
+		if AbsF64(pStart.y - pEnd.y) > 0.01 {
+			return Poly6{ pts: [pStart, pEnd, zPt, zPt, zPt, zPt]; len: 2 }
+		}
+		return Poly6{ pts: [pStart, zPt, zPt, zPt, zPt, zPt]; len: 1 }
+	}
+	let midY = (pStart.y + pEnd.y) * 0.5
+	let m1 = Point2D{ x: pStart.x; y: midY }
+	let m2 = Point2D{ x: pEnd.x; y: midY }
+	if AbsF64(pStart.y - midY) > 0.01 && AbsF64(midY - pEnd.y) > 0.01 {
+		return Poly6{ pts: [pStart, m1, m2, pEnd, zPt, zPt]; len: 4 }
+	}
+	SimplifyPoly6([pStart, m1, m2, pEnd, zPt, zPt], 4)
+}
+
+@NoGC
+fun BuildDirectLRPoly(pStart: Point2D, pEnd: Point2D) -> Poly6 {
+	let zPt = Point2D{ x: 0.0; y: 0.0 }
+	if AbsF64(pStart.y - pEnd.y) < 0.01 {
+		if AbsF64(pStart.x - pEnd.x) > 0.01 {
+			return Poly6{ pts: [pStart, pEnd, zPt, zPt, zPt, zPt]; len: 2 }
+		}
+		return Poly6{ pts: [pStart, zPt, zPt, zPt, zPt, zPt]; len: 1 }
+	}
+	let midX = (pStart.x + pEnd.x) * 0.5
+	let m1 = Point2D{ x: midX; y: pStart.y }
+	let m2 = Point2D{ x: midX; y: pEnd.y }
+	if AbsF64(pStart.x - midX) > 0.01 && AbsF64(midX - pEnd.x) > 0.01 {
+		return Poly6{ pts: [pStart, m1, m2, pEnd, zPt, zPt]; len: 4 }
+	}
+	SimplifyPoly6([pStart, m1, m2, pEnd, zPt, zPt], 4)
+}
+
+@NoGC
+fun RouteSelfLoop(srcRect: Rect2D, clear: F64, laneBump: F64) -> Poly6 {
+	let zPt = Point2D{ x: 0.0; y: 0.0 }
+	let right = srcRect.x + srcRect.width
+	let cx = srcRect.x + srcRect.width * 0.5
+	let cy = srcRect.y + srcRect.height * 0.5
+	let p0 = Point2D{ x: right; y: cy - 6.0 }
+	let p1 = Point2D{ x: right + clear + 16.0 + laneBump; y: cy - 6.0 }
+	let p2 = Point2D{ x: right + clear + 16.0 + laneBump; y: srcRect.y - clear - 12.0 }
+	let p3 = Point2D{ x: cx; y: srcRect.y - clear - 12.0 }
+	let p4 = Point2D{ x: cx; y: srcRect.y }
+	SimplifyPoly6([p0, p1, p2, p3, p4, zPt], 5)
+}
+
+@NoGC
+fun UpdateLocalXSpanForLayer(
+	var span: XSpan,
+	yLo: F64,
+	yHi: F64,
+	rectsSl: Slice[Rect2D],
+	layerNodesSl: Slice[I64],
+	start: I64,
+	end: I64,
+	u: I64,
+	v: I64,
+) {
+	var k = start
+	for k < end {
+		let ni = layerNodesSl[k]
+		if ni != u && ni != v {
+			let ob = rectsSl[ni]
+			if ob.y + ob.height >= yLo && ob.y <= yHi {
+				span.minX = MinF64(span.minX, ob.x)
+				span.maxX = MaxF64(span.maxX, ob.x + ob.width)
 			}
-			li += 1
 		}
-		si += 1
+		k += 1
 	}
-	false
 }
 
 @NoGC
-fun Poly6Midpoint(poly: Poly6) -> Point2D {
-	let n = poly.len
-	if n == 0 {
-		return Point2D{ x: 0.0; y: 0.0 }
+fun ComputeLocalXSpan(ctx: RouteCtx, srcRect: Rect2D, dstRect: Rect2D, yLo: F64, yHi: F64, u: I64, v: I64) -> XSpan {
+	var span = XSpan{
+		minX: MinF64(srcRect.x, dstRect.x)
+		maxX: MaxF64(srcRect.x + srcRect.width, dstRect.x + dstRect.width)
 	}
-	if n == 1 {
-		return poly.pts[0]
-	}
-	var total = 0.0
-	var i: I64 = 0
-	for i + 1 < n {
-		total += AbsF64(poly.pts[i + 1].x - poly.pts[i].x) + AbsF64(poly.pts[i + 1].y - poly.pts[i].y)
-		i += 1
-	}
-	let half = total * 0.5
-	var acc = 0.0
-	i = 0
-	for i + 1 < n {
-		let a = poly.pts[i]
-		let b = poly.pts[i + 1]
-		let seg = AbsF64(b.x - a.x) + AbsF64(b.y - a.y)
-		if acc + seg >= half && seg > 0.001 {
-			let t = (half - acc) / seg
-			return Point2D{ x: a.x + (b.x - a.x) * t; y: a.y + (b.y - a.y) * t }
+	var li: I64 = 0
+	for li < ctx.layerBoxesSl.Len() {
+		let lb = ctx.layerBoxesSl[li]
+		if lb.maxY >= yLo && lb.minY <= yHi {
+			UpdateLocalXSpanForLayer(var span, yLo, yHi, ctx.rectsSl, ctx.layerNodesSl, lb.start, lb.end, u, v)
 		}
-		acc += seg
-		i += 1
+		li += 1
 	}
-	poly.pts[n / 2]
+	span
 }
 
-fun Poly6ToList(poly: Poly6) -> List[Point2D] {
-	let out = List[Point2D].WithCapacity(poly.len)
-	var i: I64 = 0
-	for i < poly.len {
-		out.Push(poly.pts[i])
+@NoGC
+fun BuildChannelTBPoly(pStart: Point2D, stubOut: Point2D, stubIn: Point2D, pEnd: Point2D, channelX: F64) -> Poly6 {
+	SimplifyPoly6(
+		[
+			pStart,
+			stubOut,
+			Point2D{ x: channelX; y: stubOut.y },
+			Point2D{ x: channelX; y: stubIn.y },
+			stubIn,
+			pEnd,
+		],
+		6,
+	)
+}
+
+@NoGC
+fun BuildChannelLRPoly(pStart: Point2D, stubOut: Point2D, stubIn: Point2D, pEnd: Point2D, channelY: F64) -> Poly6 {
+	SimplifyPoly6(
+		[
+			pStart,
+			stubOut,
+			Point2D{ x: stubOut.x; y: channelY },
+			Point2D{ x: stubIn.x; y: channelY },
+			stubIn,
+			pEnd,
+		],
+		6,
+	)
+}
+
+fun RouteTopToBottomEdge(ctx: RouteCtx, e: DiagramEdge, u: I64, v: I64, rev: Bool, laneBump: F64) -> Poly6 {
+	let srcRect = ctx.rectsSl[u]
+	let dstRect = ctx.rectsSl[v]
+	let clear = ctx.clear
+	let pStart = if e.fromPort.IsSome() {
+		ResolvePortAnchor(srcRect, ctx.nodesSl[u].node.ports.AsSlice(), e.fromPort, if rev { .North } else { .South })
+	} else {
+		AnchorOnSide(srcRect, if rev { .North } else { .South }, 0.5)
+	}
+	let pEnd = if e.toPort.IsSome() {
+		ResolvePortAnchor(dstRect, ctx.nodesSl[v].node.ports.AsSlice(), e.toPort, if rev { .South } else { .North })
+	} else {
+		AnchorOnSide(dstRect, if rev { .South } else { .North }, 0.5)
+	}
+	let stubOut = Point2D{
+		x: pStart.x
+		y: if rev {
+			pStart.y - clear
+		} else {
+			pStart.y + clear
+		}
+	}
+	let stubIn = Point2D{ x: pEnd.x; y: if rev { pEnd.y + clear } else { pEnd.y - clear } }
+
+	if rev || pStart.y >= pEnd.y {
+		return BuildChannelTBPoly(pStart, stubOut, stubIn, pEnd, ctx.globalMaxX + clear + 18.0 + laneBump)
+	}
+	let midY = (pStart.y + pEnd.y) * 0.5
+	let nLayers = ctx.layerBoxesSl.Len()
+	var liStart: I64 = 0
+	var liEnd = nLayers
+	if ctx.monotonicLayers && e.fromPort.IsNone() && e.toPort.IsNone() && ctx.layerOfSl.Len() == ctx.rectsSl.Len() {
+		let lu = ctx.layerOfSl[u]
+		let lv = ctx.layerOfSl[v]
+		if lu >= 0 && lu <= lv && lv < nLayers {
+			liStart = lu
+			liEnd = lv + 1
+		}
+	}
+	if !DirectTBHitsLayers(
+			pStart,
+			pEnd,
+			midY,
+			ctx.rectsSl,
+			ctx.layerBoxesSl,
+			ctx.layerNodesSl,
+			liStart,
+			liEnd,
+			u,
+			v,
+			clear * 0.5,
+		) {
+		return BuildDirectTBPoly(pStart, pEnd)
+	}
+	let span = ComputeLocalXSpan(ctx, srcRect, dstRect, MinF64(pStart.y, pEnd.y), MaxF64(pStart.y, pEnd.y), u, v)
+	let candRight = BuildChannelTBPoly(pStart, stubOut, stubIn, pEnd, span.maxX + clear + 12.0 + laneBump)
+	if !Poly6HitsAnyObstacle(candRight, ctx.rectsSl, ctx.layerBoxesSl, ctx.layerNodesSl, u, v, clear * 0.4) {
+		return candRight
+	}
+	let candLeft = BuildChannelTBPoly(pStart, stubOut, stubIn, pEnd, span.minX - clear - 12.0 - laneBump)
+	if !Poly6HitsAnyObstacle(candLeft, ctx.rectsSl, ctx.layerBoxesSl, ctx.layerNodesSl, u, v, clear * 0.4) {
+		return candLeft
+	}
+	BuildChannelTBPoly(pStart, stubOut, stubIn, pEnd, ctx.globalMaxX + clear + 20.0 + laneBump)
+}
+
+fun RouteLeftToRightEdge(ctx: RouteCtx, e: DiagramEdge, u: I64, v: I64, rev: Bool, laneBump: F64) -> Poly6 {
+	let srcRect = ctx.rectsSl[u]
+	let dstRect = ctx.rectsSl[v]
+	let clear = ctx.clear
+	let pStart = if e.fromPort.IsSome() {
+		ResolvePortAnchor(srcRect, ctx.nodesSl[u].node.ports.AsSlice(), e.fromPort, if rev { .West } else { .East })
+	} else {
+		AnchorOnSide(srcRect, if rev { .West } else { .East }, 0.5)
+	}
+	let pEnd = if e.toPort.IsSome() {
+		ResolvePortAnchor(dstRect, ctx.nodesSl[v].node.ports.AsSlice(), e.toPort, if rev { .East } else { .West })
+	} else {
+		AnchorOnSide(dstRect, if rev { .East } else { .West }, 0.5)
+	}
+	let stubOut = Point2D{
+		x: if rev {
+			pStart.x - clear
+		} else {
+			pStart.x + clear
+		}
+		y: pStart.y
+	}
+	let stubIn = Point2D{ x: if rev { pEnd.x + clear } else { pEnd.x - clear }; y: pEnd.y }
+
+	if !rev && pStart.x < pEnd.x {
+		let direct = BuildDirectLRPoly(pStart, pEnd)
+		if !Poly6HitsAnyObstacle(direct, ctx.rectsSl, ctx.layerBoxesSl, ctx.layerNodesSl, u, v, clear * 0.5) {
+			return direct
+		}
+	}
+	BuildChannelLRPoly(pStart, stubOut, stubIn, pEnd, ctx.globalMaxY + clear + 18.0 + laneBump)
+}
+
+fun BuildLayerBoxesFromCsr(rectsSl: Slice[Rect2D], layerOffSl: Slice[I64], layerNodesSl: Slice[I64]) -> List[LayerBox] {
+	let layerCount = if layerOffSl.Len() > 0 {
+		layerOffSl.Len() - 1
+	} else {
+		0
+	}
+	let boxes = List[LayerBox].WithCapacity(layerCount)
+	var li: I64 = 0
+	for li < layerCount {
+		let start = layerOffSl[li]
+		let end = layerOffSl[li + 1]
+		var minX = 1.0e30
+		var minY = 1.0e30
+		var maxX = -1.0e30
+		var maxY = -1.0e30
+		var k = start
+		for k < end {
+			let r = rectsSl[layerNodesSl[k]]
+			minX = MinF64(minX, r.x)
+			minY = MinF64(minY, r.y)
+			maxX = MaxF64(maxX, r.x + r.width)
+			maxY = MaxF64(maxY, r.y + r.height)
+			k += 1
+		}
+		boxes.Push(LayerBox{
+			minX: minX
+			minY: minY
+			maxX: maxX
+			maxY: maxY
+			start: start
+			end: end
+		})
+		li += 1
+	}
+	boxes
+}
+
+@NoGC
+fun ComputeGlobalMaxExtent(rectsSl: Slice[Rect2D]) -> GlobalExtent {
+	if rectsSl.Len() == 0 {
+		return GlobalExtent{ maxX: 0.0; maxY: 0.0 }
+	}
+	var maxX = rectsSl[0].x + rectsSl[0].width
+	var maxY = rectsSl[0].y + rectsSl[0].height
+	var i: I64 = 1
+	for i < rectsSl.Len() {
+		let r = rectsSl[i]
+		maxX = MaxF64(maxX, r.x + r.width)
+		maxY = MaxF64(maxY, r.y + r.height)
 		i += 1
+	}
+	GlobalExtent{ maxX: maxX; maxY: maxY }
+}
+
+/// Internal fast path reusing precomputed `rectsSl` and flat CSR layer grouping from `LayoutGraph`.
+fun RouteOrthogonalEdgesWithLayers(
+	graph: DiagramGraph,
+	nodes: List[NodeLayout],
+	rectsSl: Slice[Rect2D],
+	layerOfSl: Slice[I64],
+	layerOffSl: Slice[I64],
+	layerNodesSl: Slice[I64],
+	rawFromSl: Slice[I64],
+	rawToSl: Slice[I64],
+	isRevSl: Slice[Bool],
+	cfg: LayoutConfig,
+	monotonicLayers: Bool,
+) -> List[EdgeLayout] {
+	let isLR = match cfg.direction {
+		.LeftToRight => true
+		.TopToBottom => false
+	}
+	let layerBoxesList = BuildLayerBoxesFromCsr(rectsSl, layerOffSl, layerNodesSl)
+	let globalExt = ComputeGlobalMaxExtent(rectsSl)
+	let ctx = RouteCtx{
+		nodesSl: nodes.AsSlice()
+		rectsSl: rectsSl
+		layerOfSl: layerOfSl
+		layerBoxesSl: layerBoxesList.AsSlice()
+		layerNodesSl: layerNodesSl
+		globalMaxX: globalExt.maxX
+		globalMaxY: globalExt.maxY
+		clear: cfg.obstacleClearance
+		monotonicLayers: monotonicLayers
+	}
+	let edgesSl = graph.edges.AsSlice()
+	let mEdges = edgesSl.Len()
+	let out = List[EdgeLayout].WithCapacity(mEdges)
+	var ei: I64 = 0
+	for ei < mEdges {
+		let e = edgesSl[ei]
+		let u = rawFromSl[ei]
+		let v = rawToSl[ei]
+		let rev = isRevSl[ei]
+		let laneBump = (ei % 5) as F64 * 8.0
+		let poly = if u == v {
+			RouteSelfLoop(rectsSl[u], ctx.clear, laneBump)
+		} else if !isLR {
+			RouteTopToBottomEdge(ctx, e, u, v, rev, laneBump)
+		} else {
+			RouteLeftToRightEdge(ctx, e, u, v, rev, laneBump)
+		}
+		out.Push(EdgeLayout{
+			edge: e
+			points: Poly6ToList(poly)
+			labelPos: Poly6Midpoint(poly)
+			reversedForLayout: rev
+		})
+		ei += 1
 	}
 	out
 }
@@ -233,387 +367,60 @@ pub fun RouteOrthogonalEdges(
 	isReversed: List[Bool],
 	cfg: LayoutConfig,
 ) -> List[EdgeLayout] {
-	let isLR = match cfg.direction {
-		.LeftToRight => true
-		.TopToBottom => false
-	}
 	let nNodes = nodes.Len()
 	let nodesSl = nodes.AsSlice()
-	// Pre-extract compact 32B Rect2D list + per-layer AABBs + global extent for O(layers) obstacle pruning.
 	let rectsList = List[Rect2D].WithCapacity(nNodes)
-	var globalMinX = 0.0
-	var globalMaxX = 0.0
-	var globalMinY = 0.0
-	var globalMaxY = 0.0
+	let layerOfList = List[I64].WithCapacity(nNodes)
 	var maxLayer: I64 = 0
 	var ni: I64 = 0
 	for ni < nNodes {
 		let nl = nodesSl[ni]
-		let r = nl.bounds
-		rectsList.Push(r)
-		if nl.layer > maxLayer {
-			maxLayer = nl.layer
-		}
-		let rr = r.x + r.width
-		let rb = r.y + r.height
-		if ni == 0 {
-			globalMinX = r.x
-			globalMaxX = rr
-			globalMinY = r.y
-			globalMaxY = rb
-		} else {
-			if r.x < globalMinX {
-				globalMinX = r.x
-			}
-			if rr > globalMaxX {
-				globalMaxX = rr
-			}
-			if r.y < globalMinY {
-				globalMinY = r.y
-			}
-			if rb > globalMaxY {
-				globalMaxY = rb
-			}
+		rectsList.Push(nl.bounds)
+		let cl = if nl.layer < 0 { 0 } else { nl.layer }
+		layerOfList.Push(cl)
+		if cl > maxLayer {
+			maxLayer = cl
 		}
 		ni += 1
 	}
 	let layerCount = if nNodes == 0 { 0 } else { maxLayer + 1 }
-	let layerCounts = List[I64].WithCapacity(layerCount)
-	var li: I64 = 0
-	for li < layerCount {
-		layerCounts.Push(0)
-		li += 1
-	}
+	let layerCounts = NewZeroI64List(layerCount)
 	ni = 0
 	for ni < nNodes {
-		let l = nodesSl[ni].layer
-		let cl = if l < 0 { 0 } else { l }
-		layerCounts[cl] += 1
+		layerCounts[layerOfList[ni]] += 1
 		ni += 1
 	}
-	let layerBoxesList = List[LayerBox].WithCapacity(layerCount)
+	let layerOff = List[I64].WithCapacity(layerCount + 1)
 	let layerFill = List[I64].WithCapacity(layerCount)
 	var off: I64 = 0
-	li = 0
+	var li: I64 = 0
 	for li < layerCount {
-		let cnt = layerCounts[li]
+		layerOff.Push(off)
 		layerFill.Push(off)
-		layerBoxesList.Push(LayerBox{
-			minX: 1.0e30
-			minY: 1.0e30
-			maxX: -1.0e30
-			maxY: -1.0e30
-			start: off
-			end: off + cnt
-		})
-		off += cnt
+		off += layerCounts[li]
 		li += 1
 	}
-	let layerNodesList = List[I64].WithCapacity(nNodes)
+	layerOff.Push(off)
+	let layerNodes = NewZeroI64List(nNodes)
 	ni = 0
 	for ni < nNodes {
-		layerNodesList.Push(0)
-		ni += 1
-	}
-	let rectsSl = rectsList.AsSlice()
-	ni = 0
-	for ni < nNodes {
-		let l = nodesSl[ni].layer
-		let cl = if l < 0 { 0 } else { l }
+		let cl = layerOfList[ni]
 		let pos = layerFill[cl]
-		layerNodesList[pos] = ni
+		layerNodes[pos] = ni
 		layerFill[cl] = pos + 1
-		let r = rectsSl[ni]
-		var lb = layerBoxesList[cl]
-		if r.x < lb.minX {
-			lb.minX = r.x
-		}
-		if r.y < lb.minY {
-			lb.minY = r.y
-		}
-		if r.x + r.width > lb.maxX {
-			lb.maxX = r.x + r.width
-		}
-		if r.y + r.height > lb.maxY {
-			lb.maxY = r.y + r.height
-		}
-		layerBoxesList[cl] = lb
 		ni += 1
 	}
-	let layerBoxesSl = layerBoxesList.AsSlice()
-	let layerNodesSl = layerNodesList.AsSlice()
-	let edgesSl = graph.edges.AsSlice()
-	let rawFromSl = rawFrom.AsSlice()
-	let rawToSl = rawTo.AsSlice()
-	let isRevSl = isReversed.AsSlice()
-	let mEdges = edgesSl.Len()
-
-	let out = List[EdgeLayout].WithCapacity(mEdges)
-	let zPt = Point2D.New(0.0, 0.0)
-	var ei: I64 = 0
-	for ei < mEdges {
-		let e = edgesSl[ei]
-		let u = rawFromSl[ei]
-		let v = rawToSl[ei]
-		let srcRect = rectsSl[u]
-		let dstRect = rectsSl[v]
-		let rev = isRevSl[ei]
-		let clear = cfg.obstacleClearance
-		let laneBump = (ei % 5) as F64 * 8.0
-
-		var poly = Poly6{ pts: [zPt, zPt, zPt, zPt, zPt, zPt]; len: 0 }
-		if u == v {
-			// Self-loop routed cleanly around the right/top edge of the node.
-			let right = srcRect.x + srcRect.width
-			let cx = srcRect.x + srcRect.width * 0.5
-			let cy = srcRect.y + srcRect.height * 0.5
-			let p0 = Point2D.New(right, cy - 6.0)
-			let p1 = Point2D.New(right + clear + 16.0 + laneBump, cy - 6.0)
-			let p2 = Point2D.New(right + clear + 16.0 + laneBump, srcRect.y - clear - 12.0)
-			let p3 = Point2D.New(cx, srcRect.y - clear - 12.0)
-			let p4 = Point2D.New(cx, srcRect.y)
-			poly = SimplifyPoly6([p0, p1, p2, p3, p4, zPt], 5)
-		} else if !isLR {
-			// Top-to-Bottom orthogonal routing.
-			let pStart = ResolvePortAnchor(
-				srcRect,
-				nodesSl[u].node.ports.AsSlice(),
-				e.fromPort,
-				if rev { .North } else { .South },
-			)
-			let pEnd = ResolvePortAnchor(
-				dstRect,
-				nodesSl[v].node.ports.AsSlice(),
-				e.toPort,
-				if rev { .South } else { .North },
-			)
-			let stubOut = Point2D.New(pStart.x, if rev {
-				pStart.y - clear
-			} else {
-				pStart.y + clear
-			})
-			let stubIn = Point2D.New(pEnd.x, if rev { pEnd.y + clear } else { pEnd.y - clear })
-
-			if !rev && pStart.y < pEnd.y {
-				let midY = (pStart.y + pEnd.y) * 0.5
-				let direct = SimplifyPoly6(
-					[pStart, Point2D.New(pStart.x, midY), Point2D.New(pEnd.x, midY), pEnd, zPt, zPt],
-					4,
-				)
-				if !Poly6HitsAnyObstacle(direct, rectsSl, layerBoxesSl, layerNodesSl, u, v, clear * 0.5) {
-					poly = direct
-				} else {
-					var localMinX = MinF64(srcRect.x, dstRect.x)
-					var localMaxX = MaxF64(srcRect.x + srcRect.width, dstRect.x + dstRect.width)
-					let yLo = MinF64(pStart.y, pEnd.y)
-					let yHi = MaxF64(pStart.y, pEnd.y)
-					var k: I64 = 0
-					for k < nNodes {
-						if k != u && k != v {
-							let ob = rectsSl[k]
-							if ob.y + ob.height >= yLo && ob.y <= yHi {
-								if ob.x < localMinX {
-									localMinX = ob.x
-								}
-								if ob.x + ob.width > localMaxX {
-									localMaxX = ob.x + ob.width
-								}
-							}
-						}
-						k += 1
-					}
-					let rightX = localMaxX + clear + 12.0 + laneBump
-					let leftX = localMinX - clear - 12.0 - laneBump
-					let candRight = SimplifyPoly6(
-						[
-							pStart, stubOut, Point2D.New(rightX, stubOut.y),
-							Point2D.New(rightX, stubIn.y), stubIn, pEnd,
-						],
-						6,
-					)
-					if !Poly6HitsAnyObstacle(candRight, rectsSl, layerBoxesSl, layerNodesSl, u, v, clear * 0.4) {
-						poly = candRight
-					} else {
-						let candLeft = SimplifyPoly6(
-							[
-								pStart, stubOut, Point2D.New(leftX, stubOut.y),
-								Point2D.New(leftX, stubIn.y), stubIn, pEnd,
-							],
-							6,
-						)
-						if !Poly6HitsAnyObstacle(candLeft, rectsSl, layerBoxesSl, layerNodesSl, u, v, clear * 0.4) {
-							poly = candLeft
-						} else {
-							let outerX = globalMaxX + clear + 20.0 + laneBump
-							poly = SimplifyPoly6(
-								[
-									pStart, stubOut, Point2D.New(outerX, stubOut.y),
-									Point2D.New(outerX, stubIn.y), stubIn, pEnd,
-								],
-								6,
-							)
-						}
-					}
-				}
-			} else {
-				let outerX = globalMaxX + clear + 18.0 + laneBump
-				poly = SimplifyPoly6(
-					[
-						pStart, stubOut, Point2D.New(outerX, stubOut.y),
-						Point2D.New(outerX, stubIn.y), stubIn, pEnd,
-					],
-					6,
-				)
-			}
-		} else {
-			// Left-to-Right orthogonal routing.
-			let pStart = ResolvePortAnchor(
-				srcRect,
-				nodesSl[u].node.ports.AsSlice(),
-				e.fromPort,
-				if rev { .West } else { .East },
-			)
-			let pEnd = ResolvePortAnchor(
-				dstRect,
-				nodesSl[v].node.ports.AsSlice(),
-				e.toPort,
-				if rev { .East } else { .West },
-			)
-			let stubOut = Point2D.New(
-				if rev {
-					pStart.x - clear
-				} else {
-					pStart.x + clear
-				},
-				pStart.y,
-			)
-			let stubIn = Point2D.New(if rev { pEnd.x + clear } else { pEnd.x - clear }, pEnd.y)
-
-			if !rev && pStart.x < pEnd.x {
-				let midX = (pStart.x + pEnd.x) * 0.5
-				let direct = SimplifyPoly6(
-					[pStart, Point2D.New(midX, pStart.y), Point2D.New(midX, pEnd.y), pEnd, zPt, zPt],
-					4,
-				)
-				if !Poly6HitsAnyObstacle(direct, rectsSl, layerBoxesSl, layerNodesSl, u, v, clear * 0.5) {
-					poly = direct
-				} else {
-					let outerY = globalMaxY + clear + 18.0 + laneBump
-					poly = SimplifyPoly6(
-						[
-							pStart, stubOut, Point2D.New(stubOut.x, outerY),
-							Point2D.New(stubIn.x, outerY), stubIn, pEnd,
-						],
-						6,
-					)
-				}
-			} else {
-				let outerY = globalMaxY + clear + 18.0 + laneBump
-				poly = SimplifyPoly6(
-					[
-						pStart, stubOut, Point2D.New(stubOut.x, outerY),
-						Point2D.New(stubIn.x, outerY), stubIn, pEnd,
-					],
-					6,
-				)
-			}
-		}
-
-		out.Push(EdgeLayout{
-			edge: e
-			points: Poly6ToList(poly)
-			labelPos: Poly6Midpoint(poly)
-			reversedForLayout: rev
-		})
-		ei += 1
-	}
-	out
-}
-
-/// Interactive hit-testing for diagram nodes (honoring Circle and Diamond geometry).
-/// Returns the topmost matching node ID, or `None`.
-pub fun HitTestNode(layout: DiagramLayout, x: F64, y: F64) -> ?String {
-	let nodesSl = layout.nodes.AsSlice()
-	var i = nodesSl.Len() - 1
-	for i >= 0 {
-		let nl = nodesSl[i]
-		let r = nl.bounds
-		if r.Contains(x, y) {
-			let hit = match nl.node.shape {
-				.Circle => {
-					let dx = (x - r.CenterX()) / (r.width * 0.5)
-					let dy = (y - r.CenterY()) / (r.height * 0.5)
-					dx * dx + dy * dy <= 1.0
-				}
-				.Diamond => {
-					let dx = AbsF64(x - r.CenterX()) / (r.width * 0.5)
-					let dy = AbsF64(y - r.CenterY()) / (r.height * 0.5)
-					dx + dy <= 1.0
-				}
-				_ => true
-			}
-			if hit {
-				return .Some(nl.node.id)
-			}
-		}
-		i -= 1
-	}
-	.None
-}
-
-/// Euclidean distance from point `(px, py)` to line segment `(a, b)`.
-fun PointToSegmentDist(px: F64, py: F64, a: Point2D, b: Point2D) -> F64 {
-	let dx = b.x - a.x
-	let dy = b.y - a.y
-	let lenSq = dx * dx + dy * dy
-	if lenSq <= 0.000001 {
-		let ex = px - a.x
-		let ey = py - a.y
-		return math.Sqrt(ex * ex + ey * ey)
-	}
-	let t = ClampF64(((px - a.x) * dx + (py - a.y) * dy) / lenSq, 0.0, 1.0)
-	let projX = a.x + t * dx
-	let projY = a.y + t * dy
-	let rx = px - projX
-	let ry = py - projY
-	math.Sqrt(rx * rx + ry * ry)
-}
-
-/// Interactive hit-testing for routed edges within pixel `tolerance`.
-/// Returns the closest matching edge ID within `tolerance`, or `None`.
-pub fun HitTestEdge(layout: DiagramLayout, x: F64, y: F64, tolerance: F64) -> ?String {
-	let tol = if tolerance < 0.5 { 0.5 } else { tolerance }
-	var bestDist = tol + 1.0
-	var bestId: ?String = .None
-	let edgesSl = layout.edges.AsSlice()
-	var i: I64 = 0
-	for i < edgesSl.Len() {
-		let el = edgesSl[i]
-		let pts = el.points.AsSlice()
-		var s: I64 = 0
-		for s + 1 < pts.Len() {
-			let d = PointToSegmentDist(x, y, pts[s], pts[s + 1])
-			if d <= tol && d < bestDist {
-				bestDist = d
-				bestId = .Some(el.edge.id)
-			}
-			s += 1
-		}
-		i += 1
-	}
-	bestId
-}
-
-/// Interactive hit-testing for swimlane/group containers.
-/// Returns the topmost matching group ID, or `None`.
-pub fun HitTestGroup(layout: DiagramLayout, x: F64, y: F64) -> ?String {
-	let groupsSl = layout.groups.AsSlice()
-	var i = groupsSl.Len() - 1
-	for i >= 0 {
-		if groupsSl[i].bounds.Contains(x, y) {
-			return .Some(groupsSl[i].group.id)
-		}
-		i -= 1
-	}
-	.None
+	RouteOrthogonalEdgesWithLayers(
+		graph,
+		nodes,
+		rectsList.AsSlice(),
+		layerOfList.AsSlice(),
+		layerOff.AsSlice(),
+		layerNodes.AsSlice(),
+		rawFrom.AsSlice(),
+		rawTo.AsSlice(),
+		isReversed.AsSlice(),
+		cfg,
+		false,
+	)
 }

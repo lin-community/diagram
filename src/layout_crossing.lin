@@ -1,0 +1,252 @@
+//! Sugiyama Step 3: Multi-pass barycenter crossing reduction (with exact fixed-point early exit)
+//! and adjacent-layer crossing count over flat CSR adjacency.
+
+struct BaryEntry {
+	nodeIdx: I64
+	bary: F64
+	tiePos: I64
+}
+
+fun SortBaryEntries(arr: List[BaryEntry]) {
+	let n = arr.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = arr[i]
+		var j = i - 1
+		for j >= 0 && (arr[j].bary > key.bary || (arr[j].bary == key.bary && arr[j].tiePos > key.tiePos)) {
+			arr[j + 1] = arr[j]
+			j -= 1
+		}
+		arr[j + 1] = key
+		i += 1
+	}
+}
+
+@Inline
+@NoGC
+fun ComputeNodeBary(
+	node: I64,
+	fallbackIdx: I64,
+	adjOff: Slice[I64],
+	adjNodes: Slice[I64],
+	layerOf: Slice[I64],
+	orderOf: List[I64],
+	targetLayer: I64,
+	wantLess: Bool,
+) -> F64 {
+	var sum = 0.0
+	var cnt: I64 = 0
+	var p = adjOff[node]
+	let pEnd = adjOff[node + 1]
+	for p < pEnd {
+		let nb = adjNodes[p]
+		let nl = layerOf[nb]
+		if (wantLess && nl < targetLayer) || (!wantLess && nl > targetLayer) {
+			sum += orderOf[nb] as F64
+			cnt += 1
+		}
+		p += 1
+	}
+	if cnt > 0 {
+		sum / cnt as F64
+	} else {
+		fallbackIdx as F64
+	}
+}
+
+fun SweepOneLayer(
+	layer: I64,
+	start: I64,
+	end: I64,
+	layerNodes: List[I64],
+	orderOf: List[I64],
+	adjOff: Slice[I64],
+	adjNodes: Slice[I64],
+	layerOf: Slice[I64],
+	entries: List[BaryEntry],
+	wantLess: Bool,
+) -> Bool {
+	let curLen = end - start
+	if curLen <= 1 {
+		return false
+	}
+	entries.Clear()
+	var isSorted = true
+	var prevBary = -1.0e30
+	var idx: I64 = 0
+	for idx < curLen {
+		let nid = layerNodes[start + idx]
+		let bary = ComputeNodeBary(nid, idx, adjOff, adjNodes, layerOf, orderOf, layer, wantLess)
+		if idx > 0 && bary < prevBary {
+			isSorted = false
+		}
+		prevBary = bary
+		entries.Push(BaryEntry{ nodeIdx: nid; bary: bary; tiePos: idx })
+		idx += 1
+	}
+	if isSorted {
+		return false
+	}
+	SortBaryEntries(entries)
+	var changed = false
+	idx = 0
+	for idx < curLen {
+		let nid = entries[idx].nodeIdx
+		if layerNodes[start + idx] != nid {
+			layerNodes[start + idx] = nid
+			changed = true
+		}
+		orderOf[nid] = idx
+		idx += 1
+	}
+	changed
+}
+
+/// Step 3: Multi-pass barycenter crossing reduction with exact fixed-point early exit.
+fun ReduceCrossings(layers: LayeredCsr, dag: DagCsr, crossingPasses: I64) {
+	if crossingPasses <= 0 || layers.layerCount <= 1 {
+		return
+	}
+	let cap = if layers.maxLayerWidth < 8 {
+		8
+	} else {
+		layers.maxLayerWidth
+	}
+	let entries = List[BaryEntry].WithCapacity(cap)
+	let layerOffSl = layers.layerOff.AsSlice()
+	let layerOfSl = layers.layerOf.AsSlice()
+	let dagInOffSl = dag.dagInOff.AsSlice()
+	let dagInFromSl = dag.dagInFrom.AsSlice()
+	let dagOutOffSl = dag.dagOutOff.AsSlice()
+	let dagOutToSl = dag.dagOutTo.AsSlice()
+
+	var pass: I64 = 0
+	for pass < crossingPasses {
+		var anyChanged = false
+		var l: I64 = 1
+		for l < layers.layerCount {
+			if SweepOneLayer(
+					l,
+					layerOffSl[l],
+					layerOffSl[l + 1],
+					layers.layerNodes,
+					layers.orderOf,
+					dagInOffSl,
+					dagInFromSl,
+					layerOfSl,
+					entries,
+					true,
+				) {
+				anyChanged = true
+			}
+			l += 1
+		}
+		l = layers.layerCount - 2
+		for l >= 0 {
+			if SweepOneLayer(
+					l,
+					layerOffSl[l],
+					layerOffSl[l + 1],
+					layers.layerNodes,
+					layers.orderOf,
+					dagOutOffSl,
+					dagOutToSl,
+					layerOfSl,
+					entries,
+					false,
+				) {
+				anyChanged = true
+			}
+			l -= 1
+		}
+		if !anyChanged {
+			break
+		}
+		pass += 1
+	}
+}
+
+/// Counts pairwise edge crossings between adjacent layers using CSR adjacency and reusable buffers.
+fun CountCrossingsBetweenCsr(
+	upper: Slice[I64],
+	orderOf: Slice[I64],
+	dagOutOff: Slice[I64],
+	dagOutTo: Slice[I64],
+	layerOf: Slice[I64],
+	lowerLayer: I64,
+	uPos: List[I64],
+	vPos: List[I64],
+) -> I64 {
+	uPos.Clear()
+	vPos.Clear()
+	var ui: I64 = 0
+	for ui < upper.Len() {
+		let u = upper[ui]
+		var k = dagOutOff[u]
+		let end = dagOutOff[u + 1]
+		for k < end {
+			let v = dagOutTo[k]
+			if layerOf[v] == lowerLayer {
+				uPos.Push(ui)
+				vPos.Push(orderOf[v])
+			}
+			k += 1
+		}
+		ui += 1
+	}
+	let uSl = uPos.AsSlice()
+	let vSl = vPos.AsSlice()
+	let m = uSl.Len()
+	var crossings: I64 = 0
+	var a: I64 = 0
+	for a < m {
+		let ua = uSl[a]
+		let va = vSl[a]
+		var b = a + 1
+		for b < m {
+			if ua < uSl[b] && va > vSl[b] {
+				crossings += 1
+			}
+			b += 1
+		}
+		a += 1
+	}
+	crossings
+}
+
+/// Computes total adjacent-layer crossings across all layers.
+fun CountAllCrossings(layers: LayeredCsr, dag: DagCsr) -> I64 {
+	if layers.layerCount <= 1 {
+		return 0
+	}
+	let bufCap = if layers.maxLayerWidth * 2 < 16 {
+		16
+	} else {
+		layers.maxLayerWidth * 2
+	}
+	let uPosBuf = List[I64].WithCapacity(bufCap)
+	let vPosBuf = List[I64].WithCapacity(bufCap)
+	let orderOfSl = layers.orderOf.AsSlice()
+	let layerOfSl = layers.layerOf.AsSlice()
+	let layerOffSl = layers.layerOff.AsSlice()
+	let layerNodesSl = layers.layerNodes.AsSlice()
+	let dagOutOffSl = dag.dagOutOff.AsSlice()
+	let dagOutToSl = dag.dagOutTo.AsSlice()
+
+	var totalCrossings: I64 = 0
+	var cl: I64 = 0
+	for cl + 1 < layers.layerCount {
+		totalCrossings += CountCrossingsBetweenCsr(
+			layerNodesSl[layerOffSl[cl]..layerOffSl[cl + 1]],
+			orderOfSl,
+			dagOutOffSl,
+			dagOutToSl,
+			layerOfSl,
+			cl + 1,
+			uPosBuf,
+			vPosBuf,
+		)
+		cl += 1
+	}
+	totalCrossings
+}

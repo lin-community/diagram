@@ -1,0 +1,324 @@
+//! Sugiyama Steps 1 & 2: CSR adjacency construction, iterative 3-color DFS cycle breaking,
+//! Kahn topological longest-path layering, and flat CSR layer grouping.
+
+struct DagCsr {
+	dagOutOff: List[I64]
+	dagOutTo: List[I64]
+	dagInOff: List[I64]
+	dagInFrom: List[I64]
+	indeg: List[I64]
+	isReversed: List[Bool]
+	reversedCount: I64
+	workColor: List[I64]
+	workCursor: List[I64]
+	workStack: List[I64]
+}
+
+struct LayeredCsr {
+	layerOf: List[I64]
+	orderOf: List[I64]
+	layerOff: List[I64]
+	layerNodes: List[I64]
+	layerCount: I64
+	maxLayerWidth: I64
+}
+
+/// Runs iterative 3-color DFS from `start` over CSR outgoing edges, marking feedback arcs.
+fun RunDfsFrom(
+	start: I64,
+	color: List[I64],
+	cursor: List[I64],
+	stack: List[I64],
+	rawOutOffSl: Slice[I64],
+	rawOutEdgeSl: Slice[I64],
+	rawToSl: Slice[I64],
+	isReversed: List[Bool],
+) -> I64 {
+	var reversed: I64 = 0
+	color[start] = 1
+	stack.Push(start)
+	for stack.Len() > 0 {
+		let u = stack[stack.Len() - 1]
+		let cPos = cursor[u]
+		if cPos >= rawOutOffSl[u + 1] {
+			color[u] = 2
+			_ = stack.Pop()
+			continue
+		}
+		let ei = rawOutEdgeSl[cPos]
+		cursor[u] = cPos + 1
+		let v = rawToSl[ei]
+		if color[v] == 0 {
+			color[v] = 1
+			stack.Push(v)
+		} else if color[v] == 1 {
+			isReversed[ei] = true
+			reversed += 1
+		}
+	}
+	reversed
+}
+
+@Cold
+fun BuildCyclicDagCsr(
+	n: I64,
+	m: I64,
+	nonSelfCount: I64,
+	rawFromSl: Slice[I64],
+	rawToSl: Slice[I64],
+	isReversed: List[Bool],
+	reversedCount: I64,
+	color: List[I64],
+	cursor: List[I64],
+	stack: List[I64],
+) -> DagCsr {
+	let dagOutDeg = NewZeroI64List(n)
+	let indeg = NewZeroI64List(n)
+	let isRevSl = isReversed.AsSlice()
+	var i: I64 = 0
+	for i < m {
+		let u = rawFromSl[i]
+		let v = rawToSl[i]
+		if u != v {
+			let au = if isRevSl[i] { v } else { u }
+			let av = if isRevSl[i] { u } else { v }
+			dagOutDeg[au] += 1
+			indeg[av] += 1
+		}
+		i += 1
+	}
+	let dagOutOff = List[I64].WithCapacity(n + 1)
+	let dagInOff = List[I64].WithCapacity(n + 1)
+	let outFill = List[I64].WithCapacity(n)
+	var outAcc: I64 = 0
+	var inAcc: I64 = 0
+	i = 0
+	for i < n {
+		dagOutOff.Push(outAcc)
+		outFill.Push(outAcc)
+		outAcc += dagOutDeg[i]
+		dagInOff.Push(inAcc)
+		cursor[i] = inAcc
+		inAcc += indeg[i]
+		i += 1
+	}
+	dagOutOff.Push(outAcc)
+	dagInOff.Push(inAcc)
+
+	let dagOutTo = NewZeroI64List(nonSelfCount)
+	let dagInFrom = NewZeroI64List(nonSelfCount)
+	i = 0
+	for i < m {
+		let u = rawFromSl[i]
+		let v = rawToSl[i]
+		if u != v {
+			let au = if isRevSl[i] { v } else { u }
+			let av = if isRevSl[i] { u } else { v }
+			let op = outFill[au]
+			dagOutTo[op] = av
+			outFill[au] = op + 1
+			let ip = cursor[av]
+			dagInFrom[ip] = au
+			cursor[av] = ip + 1
+		}
+		i += 1
+	}
+	DagCsr{
+		dagOutOff: dagOutOff
+		dagOutTo: dagOutTo
+		dagInOff: dagInOff
+		dagInFrom: dagInFrom
+		indeg: indeg
+		isReversed: isReversed
+		reversedCount: reversedCount
+		workColor: color
+		workCursor: cursor
+		workStack: stack
+	}
+}
+
+/// Step 1: Builds CSR adjacency and breaks cycles via iterative 3-color DFS.
+/// Reuses `rawOutDeg` as DFS `color` and, when acyclic, maps `rawOutEdge` in-place.
+fun BuildCsrAndBreakCycles(n: I64, m: I64, idx: IndexedGraph) -> DagCsr {
+	let rawOutOff = List[I64].WithCapacity(n + 1)
+	let cursor = List[I64].WithCapacity(n)
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		rawOutOff.Push(acc)
+		cursor.Push(acc)
+		acc += idx.rawOutDeg[i]
+		idx.rawOutDeg[i] = 0
+		i += 1
+	}
+	rawOutOff.Push(acc)
+	let color = idx.rawOutDeg
+
+	let rawOutEdge = NewZeroI64List(idx.nonSelfCount)
+	let rawFromSl = idx.rawFrom.AsSlice()
+	let rawToSl = idx.rawTo.AsSlice()
+	i = 0
+	for i < m {
+		let u = rawFromSl[i]
+		if u != rawToSl[i] {
+			let pos = cursor[u]
+			rawOutEdge[pos] = i
+			cursor[u] = pos + 1
+		}
+		i += 1
+	}
+
+	i = 0
+	for i < n {
+		cursor[i] = rawOutOff[i]
+		i += 1
+	}
+	let isReversed = List[Bool].WithCapacity(m)
+	i = 0
+	for i < m {
+		isReversed.Push(false)
+		i += 1
+	}
+	var reversedCount: I64 = 0
+	let stack = List[I64].WithCapacity(n)
+	let rawOutOffSl = rawOutOff.AsSlice()
+	let rawOutEdgeSl = rawOutEdge.AsSlice()
+	var start: I64 = 0
+	for start < n {
+		if color[start] == 0 {
+			reversedCount += RunDfsFrom(start, color, cursor, stack, rawOutOffSl, rawOutEdgeSl, rawToSl, isReversed)
+		}
+		start += 1
+	}
+
+	if reversedCount > 0 {
+		return BuildCyclicDagCsr(n, m, idx.nonSelfCount, rawFromSl, rawToSl, isReversed, reversedCount, color, cursor, stack)
+	}
+
+	// Fast acyclic path: map rawOutEdge in-place from edge index -> target node index.
+	i = 0
+	for i < idx.nonSelfCount {
+		rawOutEdge[i] = rawToSl[rawOutEdge[i]]
+		i += 1
+	}
+	let dagInOff = List[I64].WithCapacity(n + 1)
+	var inAcc: I64 = 0
+	i = 0
+	for i < n {
+		dagInOff.Push(inAcc)
+		cursor[i] = inAcc
+		inAcc += idx.rawInDeg[i]
+		i += 1
+	}
+	dagInOff.Push(inAcc)
+	let dagInFrom = NewZeroI64List(idx.nonSelfCount)
+	i = 0
+	for i < m {
+		let u = rawFromSl[i]
+		let v = rawToSl[i]
+		if u != v {
+			let ip = cursor[v]
+			dagInFrom[ip] = u
+			cursor[v] = ip + 1
+		}
+		i += 1
+	}
+	DagCsr{
+		dagOutOff: rawOutOff
+		dagOutTo: rawOutEdge
+		dagInOff: dagInOff
+		dagInFrom: dagInFrom
+		indeg: idx.rawInDeg
+		isReversed: isReversed
+		reversedCount: 0
+		workColor: color
+		workCursor: cursor
+		workStack: stack
+	}
+}
+
+/// Step 2: Longest-path layer assignment via Kahn topological order and flat CSR layer grouping.
+fun AssignLayersAndGroup(n: I64, dag: DagCsr) -> LayeredCsr {
+	let dagOutOffSl = dag.dagOutOff.AsSlice()
+	let dagOutToSl = dag.dagOutTo.AsSlice()
+	let layerOf = dag.workColor
+	let queue = dag.workStack
+	queue.Clear()
+	var i: I64 = 0
+	for i < n {
+		layerOf[i] = 0
+		if dag.indeg[i] == 0 {
+			queue.Push(i)
+		}
+		i += 1
+	}
+	var qHead: I64 = 0
+	var maxLayer: I64 = 0
+	for qHead < queue.Len() {
+		let u = queue[qHead]
+		qHead += 1
+		let nextLayer = layerOf[u] + 1
+		var k = dagOutOffSl[u]
+		let oEnd = dagOutOffSl[u + 1]
+		for k < oEnd {
+			let v = dagOutToSl[k]
+			if nextLayer > layerOf[v] {
+				layerOf[v] = nextLayer
+				maxLayer = if nextLayer > maxLayer {
+					nextLayer
+				} else {
+					maxLayer
+				}
+			}
+			dag.indeg[v] -= 1
+			if dag.indeg[v] == 0 {
+				queue.Push(v)
+			}
+			k += 1
+		}
+	}
+
+	let layerCount = maxLayer + 1
+	let layerFill = NewZeroI64List(layerCount)
+	let layerOfSl = layerOf.AsSlice()
+	i = 0
+	for i < n {
+		layerFill[layerOfSl[i]] += 1
+		i += 1
+	}
+	let layerOff = List[I64].WithCapacity(layerCount + 1)
+	var maxLayerWidth: I64 = 0
+	var off: I64 = 0
+	i = 0
+	for i < layerCount {
+		let sz = layerFill[i]
+		if sz > maxLayerWidth {
+			maxLayerWidth = sz
+		}
+		layerOff.Push(off)
+		layerFill[i] = off
+		off += sz
+		i += 1
+	}
+	layerOff.Push(off)
+
+	let layerNodes = NewZeroI64List(n)
+	let orderOf = dag.workCursor
+	i = 0
+	for i < n {
+		let l = layerOfSl[i]
+		let pos = layerFill[l]
+		layerNodes[pos] = i
+		layerFill[l] = pos + 1
+		orderOf[i] = pos - layerOff[l]
+		i += 1
+	}
+	LayeredCsr{
+		layerOf: layerOf
+		orderOf: orderOf
+		layerOff: layerOff
+		layerNodes: layerNodes
+		layerCount: layerCount
+		maxLayerWidth: maxLayerWidth
+	}
+}

@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -50,18 +50,21 @@ High-level domain builders for Flowcharts, State Machines, and Architecture Topo
 - `pub fun DiagramError.New(kind: DiagramErrorKind, message: String) -> DiagramError` — Constructs a new `DiagramError`.
 - `pub fun DiagramError.ToString(self) -> String` — Formats this error as `"<Kind>: <message>"`.
 - `pub trait DiagramExporter { fun FormatName(self) -> String fun MimeType(self) -> String fun Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError] }` — Dependency-inversion contract for exporting a laid-out `DiagramLayout`.
-- `pub struct SvgDiagramExporter { pub backgroundColor: U32 pub verifyWithSvgParser: Bool }` — XSS-safe SVG exporter built on `svg` (sanitizer/parser verification) and `icons` (embedded vector glyphs).
-- `pub fun SvgDiagramExporter.New() -> SvgDiagramExporter` — Creates an `SvgDiagramExporter` with white background and strict `svg.ParseSvg(..., true)` verification.
-- `pub fun SvgDiagramExporter.ExportSvgString(self, layout: DiagramLayout) -> Result[String,DiagramError]` — Renders `layout` as an XSS-safe SVG XML string (verified against `svg.ParseSvg` when enabled).
-- `pub fun SvgDiagramExporter.FormatName(self) -> String`
-- `pub fun SvgDiagramExporter.MimeType(self) -> String`
-- `pub fun SvgDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
 - `pub struct CanvasDiagramExporter { pub backgroundColor: U32 pub scale: F64 pub maxDimension: I64 }` — Crisp RGBA8888 bitmap exporter powered by `draw2d` anti-aliased primitives and `icons`.
 - `pub fun CanvasDiagramExporter.New() -> CanvasDiagramExporter` — Creates a `CanvasDiagramExporter` with white background at 1x scale.
 - `pub fun CanvasDiagramExporter.RenderCanvas(self, layout: DiagramLayout) -> Result[draw2d.CanvasRgba,DiagramError]` — Renders `layout` directly onto a `draw2d.CanvasRgba`.
 - `pub fun CanvasDiagramExporter.FormatName(self) -> String`
 - `pub fun CanvasDiagramExporter.MimeType(self) -> String`
 - `pub fun CanvasDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
+- `pub struct SvgDiagramExporter { pub backgroundColor: U32 pub verifyWithSvgParser: Bool }` — XSS-safe SVG exporter built on `svg` (sanitizer/parser verification) and `icons` (embedded vector glyphs).
+- `pub fun SvgDiagramExporter.New() -> SvgDiagramExporter` — Creates an `SvgDiagramExporter` with white background and strict streaming `svg.SanitizeSvg` verification.
+- `pub fun SvgDiagramExporter.ExportSvgString(self, layout: DiagramLayout) -> Result[String,DiagramError]` — Renders `layout` as an XSS-safe SVG XML string (verified and sanitized via `svg` when enabled).
+- `pub fun SvgDiagramExporter.FormatName(self) -> String`
+- `pub fun SvgDiagramExporter.MimeType(self) -> String`
+- `pub fun SvgDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
+- `pub fun HitTestNode(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for diagram nodes (honoring Circle and Diamond geometry).
+- `pub fun HitTestEdge(layout: DiagramLayout, x: F64, y: F64, tolerance: F64) -> Option[String]` — Interactive hit-testing for routed edges within pixel `tolerance`.
+- `pub fun HitTestGroup(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for swimlane/group containers.
 - `pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> Result[DiagramLayout,DiagramError]` — Runs the full Sugiyama layered DAG auto-layout and orthogonal obstacle-avoiding router.
 - `pub const MAX_DIAGRAM_NODES: I64` — Maximum nodes permitted in a single diagram graph.
 - `pub const MAX_DIAGRAM_EDGES: I64` — Maximum edges permitted in a single diagram graph.
@@ -103,10 +106,9 @@ High-level domain builders for Flowcharts, State Machines, and Architecture Topo
 - `pub struct DiagramLayout { pub title: String pub width: F64 pub height: F64 pub direction: LayoutDirection pub nodes: List[NodeLayout] pub edges: List[EdgeLayout] pub groups: List[GroupLayout] pub crossingCount: I64 pub reversedEdgeCount: I64 }` — Complete laid-out diagram ready for hit-testing or export via any `DiagramExporter`.
 - `pub fun DiagramLayout.FindNode(self, id: String) -> Option[NodeLayout]` — Looks up a positioned node by ID.
 - `pub fun DiagramLayout.FindEdge(self, id: String) -> Option[EdgeLayout]` — Looks up a routed edge by ID.
+- `pub fun ParseDot(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Graphviz DOT `digraph` specification into a validated `DiagramGraph`.
+- `pub fun ParseMermaid(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Mermaid `flowchart` / `graph` specification into a validated `DiagramGraph`.
 - `pub fun RouteOrthogonalEdges(graph: DiagramGraph, nodes: List[NodeLayout], rawFrom: List[I64], rawTo: List[I64], isReversed: List[Bool], cfg: LayoutConfig) -> List[EdgeLayout]` — Routes all edges orthogonally with bounding-box obstacle avoidance.
-- `pub fun HitTestNode(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for diagram nodes (honoring Circle and Diamond geometry).
-- `pub fun HitTestEdge(layout: DiagramLayout, x: F64, y: F64, tolerance: F64) -> Option[String]` — Interactive hit-testing for routed edges within pixel `tolerance`.
-- `pub fun HitTestGroup(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for swimlane/group containers.
 - `pub fun ExportMermaid(graph: DiagramGraph, dir: LayoutDirection) -> String` — Serializes `graph` into deterministic Mermaid `flowchart TD` / `flowchart LR` syntax.
 - `pub fun ExportDot(graph: DiagramGraph, dir: LayoutDirection) -> String` — Serializes `graph` into deterministic Graphviz DOT `digraph` syntax.
 - `pub struct MermaidDiagramExporter {}` — `DiagramExporter` emitting Mermaid flowchart text from a `DiagramLayout`.
@@ -119,6 +121,4 @@ High-level domain builders for Flowcharts, State Machines, and Architecture Topo
 - `pub fun DotDiagramExporter.FormatName(self) -> String`
 - `pub fun DotDiagramExporter.MimeType(self) -> String`
 - `pub fun DotDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
-- `pub fun ParseMermaid(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Mermaid `flowchart` / `graph` specification into a validated `DiagramGraph`.
-- `pub fun ParseDot(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Graphviz DOT `digraph` specification into a validated `DiagramGraph`.
 

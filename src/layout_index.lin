@@ -1,0 +1,220 @@
+//! Fused graph validation and open-addressing string-ID indexing for Sugiyama layout.
+
+struct IndexedGraph {
+	rawFrom: List[I64]
+	rawTo: List[I64]
+	rawOutDeg: List[I64]
+	rawInDeg: List[I64]
+	nonSelfCount: I64
+}
+
+@Inline
+@NoGC
+fun HashStringBytes(bs: Slice[U8]) -> U64 {
+	var h: U64 = 14695981039346656037u64
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		h = (h ^ (bs[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	h ^ (h >> 32u64)
+}
+
+@Inline
+@NoGC
+fun NextPow2Cap(count: I64) -> I64 {
+	var cap: I64 = 16
+	let target = count * 2
+	for cap < target {
+		cap = cap * 2
+	}
+	cap
+}
+
+fun NewZeroI64List(len: I64) -> List[I64] {
+	let out = List[I64].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push(0)
+		i += 1
+	}
+	out
+}
+
+fun InsertUniqueGroup(table: List[I64], groupsSl: Slice[DiagramGroup], gid: String, idx: I64) -> Bool {
+	let mask = (table.Len() - 1) as U64
+	var slot = (HashStringBytes(gid.Bytes()) & mask) as I64
+	for {
+		let cur = table[slot]
+		if cur == 0 {
+			table[slot] = idx + 1
+			return true
+		}
+		if groupsSl[cur - 1].id == gid {
+			return false
+		}
+		slot = slot + 1 & (mask as I64)
+	}
+}
+
+fun HasGroupId(table: Slice[I64], groupsSl: Slice[DiagramGroup], gid: String) -> Bool {
+	let mask = (table.Len() - 1) as U64
+	var slot = (HashStringBytes(gid.Bytes()) & mask) as I64
+	for {
+		let cur = table[slot]
+		if cur == 0 {
+			return false
+		}
+		if groupsSl[cur - 1].id == gid {
+			return true
+		}
+		slot = slot + 1 & (mask as I64)
+	}
+}
+
+fun InsertUniqueNode(table: List[I64], nodesSl: Slice[DiagramNode], nid: String, idx: I64) -> Bool {
+	let mask = (table.Len() - 1) as U64
+	var slot = (HashStringBytes(nid.Bytes()) & mask) as I64
+	for {
+		let cur = table[slot]
+		if cur == 0 {
+			table[slot] = idx + 1
+			return true
+		}
+		if nodesSl[cur - 1].id == nid {
+			return false
+		}
+		slot = slot + 1 & (mask as I64)
+	}
+}
+
+@NoGC
+fun FindNodeIdx(table: Slice[I64], nodesSl: Slice[DiagramNode], nid: String) -> I64 {
+	let mask = (table.Len() - 1) as U64
+	var slot = (HashStringBytes(nid.Bytes()) & mask) as I64
+	for {
+		let cur = table[slot]
+		if cur == 0 {
+			return -1
+		}
+		if nodesSl[cur - 1].id == nid {
+			return cur - 1
+		}
+		slot = slot + 1 & (mask as I64)
+	}
+}
+
+fun InsertUniqueEdge(table: List[I64], edgesSl: Slice[DiagramEdge], eid: String, idx: I64) -> Bool {
+	let mask = (table.Len() - 1) as U64
+	var slot = (HashStringBytes(eid.Bytes()) & mask) as I64
+	for {
+		let cur = table[slot]
+		if cur == 0 {
+			table[slot] = idx + 1
+			return true
+		}
+		if edgesSl[cur - 1].id == eid {
+			return false
+		}
+		slot = slot + 1 & (mask as I64)
+	}
+}
+
+fun ValidateGroups(groupsSl: Slice[DiagramGroup]) -> List[I64] ! DiagramError {
+	let gCount = groupsSl.Len()
+	if gCount == 0 {
+		return .Ok([])
+	}
+	let groupTable = NewZeroI64List(NextPow2Cap(gCount))
+	var i: I64 = 0
+	for i < gCount {
+		let gid = groupsSl[i].id
+		if gid.Len() == 0 || !InsertUniqueGroup(groupTable, groupsSl, gid, i) {
+			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty group id: " + gid))
+		}
+		i += 1
+	}
+	.Ok(groupTable)
+}
+
+fun ValidateNodes(
+	nodesSl: Slice[DiagramNode],
+	groupsSl: Slice[DiagramGroup],
+	groupTableSl: Slice[I64],
+) -> List[I64] ! DiagramError {
+	let n = nodesSl.Len()
+	let gCount = groupsSl.Len()
+	let nodeTable = NewZeroI64List(NextPow2Cap(n))
+	var i: I64 = 0
+	for i < n {
+		let nd = nodesSl[i]
+		if nd.id.Len() == 0 || !InsertUniqueNode(nodeTable, nodesSl, nd.id, i) {
+			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty node id: " + nd.id))
+		}
+		if !(nd.width > 0.0 && nd.width < 1000000.0) || !(nd.height > 0.0 && nd.height < 1000000.0) {
+			return .Err(DiagramError.New(.InvalidConfig, "node dimensions must be finite and positive: " + nd.id))
+		}
+		if let .Some(gid) = nd.groupId {
+			if gCount == 0 || !HasGroupId(groupTableSl, groupsSl, gid) {
+				return .Err(DiagramError.New(.UnknownGroup, "node references unknown group: " + gid))
+			}
+		}
+		i += 1
+	}
+	.Ok(nodeTable)
+}
+
+/// Validates groups, nodes, and edges in one fused pass and builds dense integer edge endpoints.
+fun ValidateAndIndexGraph(graph: DiagramGraph) -> IndexedGraph ! DiagramError {
+	let n = graph.nodes.Len()
+	let m = graph.edges.Len()
+	let groupsSl = graph.groups.AsSlice()
+	let nodesSl = graph.nodes.AsSlice()
+	let edgesSl = graph.edges.AsSlice()
+
+	let groupTable = try ValidateGroups(groupsSl)
+	let nodeTable = try ValidateNodes(nodesSl, groupsSl, groupTable.AsSlice())
+	let nodeTableSl = nodeTable.AsSlice()
+
+	let rawFrom = List[I64].WithCapacity(m)
+	let rawTo = List[I64].WithCapacity(m)
+	let rawOutDeg = NewZeroI64List(n)
+	let rawInDeg = NewZeroI64List(n)
+	let edgeTable: List[I64] = if m > 0 {
+		NewZeroI64List(NextPow2Cap(m))
+	} else {
+		[]
+	}
+	var nonSelfCount: I64 = 0
+	var i: I64 = 0
+	for i < m {
+		let e = edgesSl[i]
+		if e.id.Len() == 0 || !InsertUniqueEdge(edgeTable, edgesSl, e.id, i) {
+			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty edge id: " + e.id))
+		}
+		let u = FindNodeIdx(nodeTableSl, nodesSl, e.fromNode)
+		if u < 0 {
+			return .Err(DiagramError.New(.UnknownNode, "edge references unknown source node: " + e.fromNode))
+		}
+		let v = FindNodeIdx(nodeTableSl, nodesSl, e.toNode)
+		if v < 0 {
+			return .Err(DiagramError.New(.UnknownNode, "edge references unknown target node: " + e.toNode))
+		}
+		rawFrom.Push(u)
+		rawTo.Push(v)
+		if u != v {
+			rawOutDeg[u] += 1
+			rawInDeg[v] += 1
+			nonSelfCount += 1
+		}
+		i += 1
+	}
+	.Ok(IndexedGraph{
+		rawFrom: rawFrom
+		rawTo: rawTo
+		rawOutDeg: rawOutDeg
+		rawInDeg: rawInDeg
+		nonSelfCount: nonSelfCount
+	})
+}

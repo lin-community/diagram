@@ -1,525 +1,24 @@
 //! Layered Sugiyama DAG auto-layout engine:
-//! 1. Cycle breaking via iterative 3-color DFS feedback arc reversal
-//! 2. Longest-path layer assignment via Kahn topological order
-//! 3. Multi-pass barycenter crossing reduction (downward + upward sweeps)
-//! 4. Coordinate placement, swimlane/group bounding box computation, and orthogonal routing.
+//! Orchestrates validation/indexing, cycle breaking, longest-path layering,
+//! barycenter crossing reduction (`src/layout_core.lin`), coordinate placement,
+//! group bounding boxes, and orthogonal obstacle-avoiding routing.
 
-struct BaryEntry {
-	nodeIdx: I64
-	bary: F64
-	tiePos: I64
-}
-
-fun SortBaryEntries(arr: List[BaryEntry]) {
-	let n = arr.Len()
-	var i: I64 = 1
-	for i < n {
-		let key = arr[i]
-		var j = i - 1
-		for j >= 0 && (arr[j].bary > key.bary || (arr[j].bary == key.bary && arr[j].tiePos > key.tiePos)) {
-			arr[j + 1] = arr[j]
-			j -= 1
-		}
-		arr[j + 1] = key
-		i += 1
-	}
-}
-
-/// Counts pairwise edge crossings between adjacent layers using CSR adjacency and reusable buffers.
-fun CountCrossingsBetweenCsr(
-	upper: Slice[I64],
-	orderOf: Slice[I64],
-	dagOutOff: Slice[I64],
-	dagOutTo: Slice[I64],
-	layerOf: Slice[I64],
-	lowerLayer: I64,
-	uPos: List[I64],
-	vPos: List[I64],
-) -> I64 {
-	uPos.Clear()
-	vPos.Clear()
-	var ui: I64 = 0
-	for ui < upper.Len() {
-		let u = upper[ui]
-		let start = dagOutOff[u]
-		let end = dagOutOff[u + 1]
-		var k = start
-		for k < end {
-			let v = dagOutTo[k]
-			if layerOf[v] == lowerLayer {
-				uPos.Push(ui)
-				vPos.Push(orderOf[v])
-			}
-			k += 1
-		}
-		ui += 1
-	}
-	let uSl = uPos.AsSlice()
-	let vSl = vPos.AsSlice()
-	let m = uSl.Len()
-	var crossings: I64 = 0
-	var a: I64 = 0
-	for a < m {
-		let ua = uSl[a]
-		let va = vSl[a]
-		var b = a + 1
-		for b < m {
-			if (ua < uSl[b] && va > vSl[b]) || (ua > uSl[b] && va < vSl[b]) {
-				crossings += 1
-			}
-			b += 1
-		}
-		a += 1
-	}
-	crossings
-}
-
-/// Runs the full Sugiyama layered DAG auto-layout and orthogonal obstacle-avoiding router.
-pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! DiagramError {
-	let n = graph.nodes.Len()
-	let m = graph.edges.Len()
-	let gCount = graph.groups.Len()
-	if n > MAX_DIAGRAM_NODES {
-		return .Err(DiagramError.New(.LimitExceeded, "diagram node count exceeds MAX_DIAGRAM_NODES"))
-	}
-	if m > MAX_DIAGRAM_EDGES {
-		return .Err(DiagramError.New(.LimitExceeded, "diagram edge count exceeds MAX_DIAGRAM_EDGES"))
-	}
-	// Validate groups & nodes & edges in one fused pass while building idToIdx + rawFrom + rawTo.
-	let groupsSl = graph.groups.AsSlice()
-	let nodesSl = graph.nodes.AsSlice()
-	let edgesSl = graph.edges.AsSlice()
-
-	let groupMap: Map[String, Bool] = [:]
-	var i: I64 = 0
-	for i < gCount {
-		let gid = groupsSl[i].id
-		if gid.Len() == 0 || groupMap.Get(gid).IsSome() {
-			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty group id: " + gid))
-		}
-		groupMap.Set(gid, true)
-		i += 1
-	}
-
-	let idToIdx: Map[String, I64] = [:]
-	i = 0
-	for i < n {
-		let nd = nodesSl[i]
-		if nd.id.Len() == 0 || idToIdx.Get(nd.id).IsSome() {
-			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty node id: " + nd.id))
-		}
-		if !(nd.width > 0.0 && nd.width < 1000000.0) || !(nd.height > 0.0 && nd.height < 1000000.0) {
-			return .Err(DiagramError.New(.InvalidConfig, "node dimensions must be finite and positive: " + nd.id))
-		}
-		if let .Some(gid) = nd.groupId {
-			if gCount == 0 || groupMap.Get(gid).IsNone() {
-				return .Err(DiagramError.New(.UnknownGroup, "node references unknown group: " + gid))
-			}
-		}
-		idToIdx.Set(nd.id, i)
-		i += 1
-	}
-
-	let rawFrom = List[I64].WithCapacity(m)
-	let rawTo = List[I64].WithCapacity(m)
-	let rawOutDeg = List[I64].WithCapacity(n)
-	i = 0
-	for i < n {
-		rawOutDeg.Push(0)
-		i += 1
-	}
-	var nonSelfCount: I64 = 0
-	let edgeMap: Map[String, Bool] = [:]
-	i = 0
-	for i < m {
-		let e = edgesSl[i]
-		if e.id.Len() == 0 || edgeMap.Get(e.id).IsSome() {
-			return .Err(DiagramError.New(.DuplicateId, "duplicate or empty edge id: " + e.id))
-		}
-		let u = match idToIdx.Get(e.fromNode) {
-			.Some(v) => v
-			.None => return .Err(DiagramError.New(.UnknownNode, "edge references unknown source node: " + e.fromNode))
-		}
-		let v = match idToIdx.Get(e.toNode) {
-			.Some(vv) => vv
-			.None => return .Err(DiagramError.New(.UnknownNode, "edge references unknown target node: " + e.toNode))
-		}
-		edgeMap.Set(e.id, true)
-		rawFrom.Push(u)
-		rawTo.Push(v)
-		if u != v {
-			rawOutDeg[u] += 1
-			nonSelfCount += 1
-		}
-		i += 1
-	}
-
-	if !(cfg.layerGap >= 4.0 && cfg.layerGap < 1000000.0) ||
-			!(cfg.nodeGap >= 4.0 && cfg.nodeGap < 1000000.0) ||
-			!(cfg.margin >= 0.0 && cfg.margin < 1000000.0) || cfg.crossingPasses < 0 {
-		return .Err(DiagramError.New(.InvalidConfig, "diagram layout config contains invalid spacing or pass count"))
-	}
-
-	if n == 0 {
-		return .Ok(DiagramLayout{
-			title: graph.title
-			width: cfg.margin * 2.0
-			height: cfg.margin * 2.0
-			direction: cfg.direction
-			nodes: []
-			edges: []
-			groups: []
-			crossingCount: 0
-			reversedEdgeCount: 0
-		})
-	}
-
-	// Build CSR adjacency for iterative 3-color DFS cycle breaking (zero per-node Lists).
-	let rawOutOff = List[I64].WithCapacity(n + 1)
-	let cursor = List[I64].WithCapacity(n)
-	var acc: I64 = 0
-	i = 0
-	for i < n {
-		rawOutOff.Push(acc)
-		cursor.Push(acc)
-		acc += rawOutDeg[i]
-		i += 1
-	}
-	rawOutOff.Push(acc)
-	let rawOutEdge = List[I64].WithCapacity(nonSelfCount)
-	i = 0
-	for i < nonSelfCount {
-		rawOutEdge.Push(0)
-		i += 1
-	}
-	let rawFromSl = rawFrom.AsSlice()
-	let rawToSl = rawTo.AsSlice()
-	i = 0
-	for i < m {
-		let u = rawFromSl[i]
-		let v = rawToSl[i]
-		if u != v {
-			let pos = cursor[u]
-			rawOutEdge[pos] = i
-			cursor[u] = pos + 1
-		}
-		i += 1
-	}
-
-	// Step 1: Cycle breaking via iterative 3-color DFS (0=White, 1=Gray, 2=Black).
-	let color = List[I64].WithCapacity(n)
-	i = 0
-	for i < n {
-		color.Push(0)
-		cursor[i] = rawOutOff[i]
-		i += 1
-	}
-	let isReversed = List[Bool].WithCapacity(m)
-	i = 0
-	for i < m {
-		isReversed.Push(false)
-		i += 1
-	}
-	var reversedCount: I64 = 0
-	let stack = List[I64].WithCapacity(n)
-	let rawOutOffSl = rawOutOff.AsSlice()
-	let rawOutEdgeSl = rawOutEdge.AsSlice()
-	var start: I64 = 0
-	for start < n {
-		if color[start] == 0 {
-			color[start] = 1
-			stack.Push(start)
-			for stack.Len() > 0 {
-				let u = stack[stack.Len() - 1]
-				let cPos = cursor[u]
-				if cPos < rawOutOffSl[u + 1] {
-					let ei = rawOutEdgeSl[cPos]
-					cursor[u] = cPos + 1
-					let v = rawToSl[ei]
-					if color[v] == 0 {
-						color[v] = 1
-						stack.Push(v)
-					} else if color[v] == 1 {
-						isReversed[ei] = true
-						reversedCount += 1
-					}
-				} else {
-					color[u] = 2
-					_ = stack.Pop()
-				}
-			}
-		}
-		start += 1
-	}
-
-	// Construct CSR acyclic graph (reversing feedback arcs and ignoring self-loops for layering).
-	let dagOutDeg = List[I64].WithCapacity(n)
-	let indeg = List[I64].WithCapacity(n)
-	i = 0
-	for i < n {
-		dagOutDeg.Push(0)
-		indeg.Push(0)
-		i += 1
-	}
-	let isRevSl = isReversed.AsSlice()
-	i = 0
-	for i < m {
-		let u = rawFromSl[i]
-		let v = rawToSl[i]
-		if u != v {
-			let au = if isRevSl[i] { v } else { u }
-			let av = if isRevSl[i] { u } else { v }
-			dagOutDeg[au] += 1
-			indeg[av] += 1
-		}
-		i += 1
-	}
-	let dagOutOff = List[I64].WithCapacity(n + 1)
-	let dagInOff = List[I64].WithCapacity(n + 1)
-	let outFill = List[I64].WithCapacity(n)
-	let inFill = List[I64].WithCapacity(n)
-	var outAcc: I64 = 0
-	var inAcc: I64 = 0
-	i = 0
-	for i < n {
-		dagOutOff.Push(outAcc)
-		outFill.Push(outAcc)
-		outAcc += dagOutDeg[i]
-		dagInOff.Push(inAcc)
-		inFill.Push(inAcc)
-		inAcc += indeg[i]
-		i += 1
-	}
-	dagOutOff.Push(outAcc)
-	dagInOff.Push(inAcc)
-
-	let dagOutTo = List[I64].WithCapacity(nonSelfCount)
-	let dagInFrom = List[I64].WithCapacity(nonSelfCount)
-	i = 0
-	for i < nonSelfCount {
-		dagOutTo.Push(0)
-		dagInFrom.Push(0)
-		i += 1
-	}
-	i = 0
-	for i < m {
-		let u = rawFromSl[i]
-		let v = rawToSl[i]
-		if u != v {
-			let au = if isRevSl[i] { v } else { u }
-			let av = if isRevSl[i] { u } else { v }
-			let op = outFill[au]
-			dagOutTo[op] = av
-			outFill[au] = op + 1
-			let ip = inFill[av]
-			dagInFrom[ip] = au
-			inFill[av] = ip + 1
-		}
-		i += 1
-	}
-
-	let dagOutOffSl = dagOutOff.AsSlice()
-	let dagOutToSl = dagOutTo.AsSlice()
-	let dagInOffSl = dagInOff.AsSlice()
-	let dagInFromSl = dagInFrom.AsSlice()
-
-	// Step 2: Longest-path layer assignment via Kahn topological order.
-	let layerOf = List[I64].WithCapacity(n)
-	let queue = List[I64].WithCapacity(n)
-	i = 0
-	for i < n {
-		layerOf.Push(0)
-		if indeg[i] == 0 {
-			queue.Push(i)
-		}
-		i += 1
-	}
-	var qHead: I64 = 0
-	var maxLayer: I64 = 0
-	for qHead < queue.Len() {
-		let u = queue[qHead]
-		qHead += 1
-		let nextLayer = layerOf[u] + 1
-		let oStart = dagOutOffSl[u]
-		let oEnd = dagOutOffSl[u + 1]
-		var k = oStart
-		for k < oEnd {
-			let v = dagOutToSl[k]
-			if nextLayer > layerOf[v] {
-				layerOf[v] = nextLayer
-				if nextLayer > maxLayer {
-					maxLayer = nextLayer
-				}
-			}
-			indeg[v] -= 1
-			if indeg[v] == 0 {
-				queue.Push(v)
-			}
-			k += 1
-		}
-	}
-
-	// Group nodes into layers.
-	let layerCount = maxLayer + 1
-	let layerSizes = List[I64].WithCapacity(layerCount)
-	i = 0
-	for i < layerCount {
-		layerSizes.Push(0)
-		i += 1
-	}
-	let layerOfSl = layerOf.AsSlice()
-	i = 0
-	for i < n {
-		layerSizes[layerOfSl[i]] += 1
-		i += 1
-	}
-	let layers = List[List[I64]].WithCapacity(layerCount)
-	var maxLayerWidth: I64 = 0
-	i = 0
-	for i < layerCount {
-		let sz = layerSizes[i]
-		if sz > maxLayerWidth {
-			maxLayerWidth = sz
-		}
-		layers.Push(List[I64].WithCapacity(sz))
-		i += 1
-	}
-	let orderOf = List[I64].WithCapacity(n)
-	i = 0
-	for i < n {
-		let l = layerOfSl[i]
-		orderOf.Push(layers[l].Len())
-		layers[l].Push(i)
-		i += 1
-	}
-
-	// Step 3: Multi-pass Barycenter Crossing Reduction (downward + upward sweeps) using a single reusable buffer.
-	let entries = List[BaryEntry].WithCapacity(if maxLayerWidth < 8 { 8 } else { maxLayerWidth })
-	var pass: I64 = 0
-	for pass < cfg.crossingPasses {
-		// Downward sweep: order layer l by mean predecessor positions in layer l-1.
-		var l: I64 = 1
-		for l < layerCount {
-			let cur = layers[l]
-			let curLen = cur.Len()
-			entries.Clear()
-			var idx: I64 = 0
-			for idx < curLen {
-				let v = cur[idx]
-				let pStart = dagInOffSl[v]
-				let pEnd = dagInOffSl[v + 1]
-				var sum = 0.0
-				var cnt: I64 = 0
-				var p = pStart
-				for p < pEnd {
-					let pu = dagInFromSl[p]
-					if layerOfSl[pu] < l {
-						sum += orderOf[pu] as F64
-						cnt += 1
-					}
-					p += 1
-				}
-				let bary = if cnt > 0 {
-					sum / cnt as F64
-				} else {
-					idx as F64
-				}
-				entries.Push(BaryEntry{ nodeIdx: v; bary: bary; tiePos: idx })
-				idx += 1
-			}
-			SortBaryEntries(entries)
-			idx = 0
-			for idx < curLen {
-				let nid = entries[idx].nodeIdx
-				cur[idx] = nid
-				orderOf[nid] = idx
-				idx += 1
-			}
-			l += 1
-		}
-
-		// Upward sweep: order layer l by mean successor positions in layer l+1.
-		l = layerCount - 2
-		for l >= 0 {
-			let cur = layers[l]
-			let curLen = cur.Len()
-			entries.Clear()
-			var idx: I64 = 0
-			for idx < curLen {
-				let u = cur[idx]
-				let sStart = dagOutOffSl[u]
-				let sEnd = dagOutOffSl[u + 1]
-				var sum = 0.0
-				var cnt: I64 = 0
-				var s = sStart
-				for s < sEnd {
-					let sv = dagOutToSl[s]
-					if layerOfSl[sv] > l {
-						sum += orderOf[sv] as F64
-						cnt += 1
-					}
-					s += 1
-				}
-				let bary = if cnt > 0 {
-					sum / cnt as F64
-				} else {
-					idx as F64
-				}
-				entries.Push(BaryEntry{ nodeIdx: u; bary: bary; tiePos: idx })
-				idx += 1
-			}
-			SortBaryEntries(entries)
-			idx = 0
-			for idx < curLen {
-				let nid = entries[idx].nodeIdx
-				cur[idx] = nid
-				orderOf[nid] = idx
-				idx += 1
-			}
-			l -= 1
-		}
-		pass += 1
-	}
-
-	// Compute total adjacent-layer crossings using reusable buffers.
-	let orderOfSl = orderOf.AsSlice()
-	let uPosBuf = List[I64].WithCapacity(if maxLayerWidth * 2 < 16 {
-		16
-	} else {
-		maxLayerWidth * 2
-	})
-	let vPosBuf = List[I64].WithCapacity(if maxLayerWidth * 2 < 16 {
-		16
-	} else {
-		maxLayerWidth * 2
-	})
-	var totalCrossings: I64 = 0
-	var cl: I64 = 0
-	for cl + 1 < layerCount {
-		totalCrossings += CountCrossingsBetweenCsr(
-			layers[cl].AsSlice(),
-			orderOfSl,
-			dagOutOffSl,
-			dagOutToSl,
-			layerOfSl,
-			cl + 1,
-			uPosBuf,
-			vPosBuf,
-		)
-		cl += 1
-	}
-
-	// Step 4: Coordinate Placement (TopToBottom or LeftToRight) with centered layers.
+fun PlaceLayerNodes(nodesSl: Slice[DiagramNode], layers: LayeredCsr, gCount: I64, cfg: LayoutConfig) -> List[Rect2D] {
+	let n = nodesSl.Len()
 	let isLR = match cfg.direction {
 		.LeftToRight => true
 		.TopToBottom => false
 	}
+	let layerCount = layers.layerCount
+	let layerOffSl = layers.layerOff.AsSlice()
+	let layerNodesSl = layers.layerNodes.AsSlice()
 	let layerBreadth = List[F64].WithCapacity(layerCount)
 	let layerDepth = List[F64].WithCapacity(layerCount)
 	var maxBreadth = 0.0
+
 	var lIdx: I64 = 0
 	for lIdx < layerCount {
-		let cur = layers[lIdx].AsSlice()
+		let cur = layerNodesSl[layerOffSl[lIdx]..layerOffSl[lIdx + 1]]
 		var breadth = 0.0
 		var depth = 0.0
 		var j: I64 = 0
@@ -544,11 +43,9 @@ pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! D
 		lIdx += 1
 	}
 
-	// Extra headroom when groups exist so group headers stay inside canvas.
 	let extraTop = if gCount > 0 { 28.0 } else { 0.0 }
-
 	let nodeBounds = List[Rect2D].WithCapacity(n)
-	i = 0
+	var i: I64 = 0
 	for i < n {
 		nodeBounds.Push(Rect2D.New(0.0, 0.0, 0.0, 0.0))
 		i += 1
@@ -557,23 +54,18 @@ pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! D
 	var curPrimary = cfg.margin + extraTop
 	lIdx = 0
 	for lIdx < layerCount {
-		let cur = layers[lIdx].AsSlice()
-		let bOffset = cfg.margin + (maxBreadth - layerBreadth[lIdx]) * 0.5
-		var curSecondary = bOffset
+		let cur = layerNodesSl[layerOffSl[lIdx]..layerOffSl[lIdx + 1]]
+		var curSecondary = cfg.margin + (maxBreadth - layerBreadth[lIdx]) * 0.5
 		let ld = layerDepth[lIdx]
 		var j: I64 = 0
 		for j < cur.Len() {
 			let ni = cur[j]
 			let nd = nodesSl[ni]
 			if isLR {
-				let x = curPrimary + (ld - nd.width) * 0.5
-				let y = curSecondary
-				nodeBounds[ni] = Rect2D.New(x, y, nd.width, nd.height)
+				nodeBounds[ni] = Rect2D.New(curPrimary + (ld - nd.width) * 0.5, curSecondary, nd.width, nd.height)
 				curSecondary += nd.height + cfg.nodeGap
 			} else {
-				let x = curSecondary
-				let y = curPrimary + (ld - nd.height) * 0.5
-				nodeBounds[ni] = Rect2D.New(x, y, nd.width, nd.height)
+				nodeBounds[ni] = Rect2D.New(curSecondary, curPrimary + (ld - nd.height) * 0.5, nd.width, nd.height)
 				curSecondary += nd.width + cfg.nodeGap
 			}
 			j += 1
@@ -581,110 +73,102 @@ pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! D
 		curPrimary += ld + cfg.layerGap
 		lIdx += 1
 	}
+	nodeBounds
+}
 
-	let nodeLayouts = List[NodeLayout].WithCapacity(n)
-	i = 0
-	for i < n {
-		nodeLayouts.Push(NodeLayout{
-			node: nodesSl[i]
-			bounds: nodeBounds[i]
-			layer: layerOfSl[i]
-			orderInLayer: orderOfSl[i]
-		})
-		i += 1
+fun ComputeOneGroupBounds(grp: DiagramGroup, nodesSl: Slice[DiagramNode], boundsSl: Slice[Rect2D]) -> ?GroupLayout {
+	var hasMember = false
+	var minX = 0.0
+	var minY = 0.0
+	var maxX = 0.0
+	var maxY = 0.0
+	var ni: I64 = 0
+	for ni < nodesSl.Len() {
+		let matchGrp = match nodesSl[ni].groupId {
+			.Some(ngid) => ngid == grp.id
+			.None => false
+		}
+		if matchGrp {
+			let rb = boundsSl[ni]
+			if !hasMember {
+				minX = rb.x
+				minY = rb.y
+				maxX = rb.Right()
+				maxY = rb.Bottom()
+				hasMember = true
+			} else {
+				minX = MinF64(minX, rb.x)
+				minY = MinF64(minY, rb.y)
+				maxX = MaxF64(maxX, rb.Right())
+				maxY = MaxF64(maxY, rb.Bottom())
+			}
+		}
+		ni += 1
 	}
+	if !hasMember {
+		return .None
+	}
+	let headerH = 22.0
+	let gx = minX - grp.padding
+	let gy = minY - grp.padding - headerH
+	let gw = maxX - minX + grp.padding * 2.0
+	let gh = maxY - minY + grp.padding * 2.0 + headerH
+	.Some(GroupLayout{ group: grp; bounds: Rect2D.New(gx, gy, gw, gh) })
+}
 
-	// Compute Group / Swimlane container rectangles enclosing member nodes.
+fun ComputeGroupLayouts(
+	groupsSl: Slice[DiagramGroup],
+	nodesSl: Slice[DiagramNode],
+	boundsSl: Slice[Rect2D],
+) -> List[GroupLayout] {
+	let gCount = groupsSl.Len()
+	if gCount == 0 {
+		return []
+	}
 	let groupLayouts = List[GroupLayout].WithCapacity(gCount)
 	var gIdx: I64 = 0
 	for gIdx < gCount {
-		let grp = groupsSl[gIdx]
-		var hasMember = false
-		var minX = 0.0
-		var minY = 0.0
-		var maxX = 0.0
-		var maxY = 0.0
-		var ni: I64 = 0
-		for ni < n {
-			if let .Some(ngid) = nodesSl[ni].groupId {
-				if ngid == grp.id {
-					let rb = nodeBounds[ni]
-					if !hasMember {
-						minX = rb.x
-						minY = rb.y
-						maxX = rb.Right()
-						maxY = rb.Bottom()
-						hasMember = true
-					} else {
-						if rb.x < minX {
-							minX = rb.x
-						}
-						if rb.y < minY {
-							minY = rb.y
-						}
-						if rb.Right() > maxX {
-							maxX = rb.Right()
-						}
-						if rb.Bottom() > maxY {
-							maxY = rb.Bottom()
-						}
-					}
-				}
-			}
-			ni += 1
-		}
-		if hasMember {
-			let headerH = 22.0
-			let gx = minX - grp.padding
-			let gy = minY - grp.padding - headerH
-			let gw = maxX - minX + grp.padding * 2.0
-			let gh = maxY - minY + grp.padding * 2.0 + headerH
-			groupLayouts.Push(GroupLayout{ group: grp; bounds: Rect2D.New(gx, gy, gw, gh) })
+		if let .Some(gl) = ComputeOneGroupBounds(groupsSl[gIdx], nodesSl, boundsSl) {
+			groupLayouts.Push(gl)
 		}
 		gIdx += 1
 	}
+	groupLayouts
+}
 
-	// Step 5: Orthogonal Edge Routing with Bounding-Box Avoidance.
-	let edgeLayouts = RouteOrthogonalEdges(graph, nodeLayouts, rawFrom, rawTo, isReversed, cfg)
+struct LayoutExtent {
+	minX: F64
+	minY: F64
+	maxX: F64
+	maxY: F64
+}
 
-	// Shift layout if any group or routed detour extended into negative coordinates.
+fun ComputeLayoutExtent(
+	boundsSl: Slice[Rect2D],
+	groupLayouts: List[GroupLayout],
+	edgeLayouts: List[EdgeLayout],
+	margin: F64,
+) -> LayoutExtent {
 	var minAllX = 0.0
 	var minAllY = 0.0
-	var maxAllX = cfg.margin * 2.0
-	var maxAllY = cfg.margin * 2.0
-	let boundsSl = nodeBounds.AsSlice()
-	i = 0
-	for i < n {
+	var maxAllX = margin * 2.0
+	var maxAllY = margin * 2.0
+	var i: I64 = 0
+	for i < boundsSl.Len() {
 		let r = boundsSl[i]
-		if r.x < minAllX {
-			minAllX = r.x
-		}
-		if r.y < minAllY {
-			minAllY = r.y
-		}
-		if r.Right() > maxAllX {
-			maxAllX = r.Right()
-		}
-		if r.Bottom() > maxAllY {
-			maxAllY = r.Bottom()
-		}
+		minAllX = MinF64(minAllX, r.x)
+		minAllY = MinF64(minAllY, r.y)
+		maxAllX = MaxF64(maxAllX, r.Right())
+		maxAllY = MaxF64(maxAllY, r.Bottom())
 		i += 1
 	}
 	i = 0
 	for i < groupLayouts.Len() {
 		let r = groupLayouts[i].bounds
-		if r.x < minAllX {
-			minAllX = r.x
-		}
-		if r.y < minAllY {
-			minAllY = r.y
-		}
-		if r.Right() > maxAllX {
-			maxAllX = r.Right()
-		}
-		if r.Bottom() > maxAllY {
-			maxAllY = r.Bottom()
-		}
+		minAllX = MinF64(minAllX, r.x)
+		minAllY = MinF64(minAllY, r.y)
+		maxAllX = MaxF64(maxAllX, r.Right())
+		maxAllY = MaxF64(maxAllY, r.Bottom())
 		i += 1
 	}
 	i = 0
@@ -693,62 +177,145 @@ pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! D
 		var pi: I64 = 0
 		for pi < ptsSl.Len() {
 			let p = ptsSl[pi]
-			if p.x < minAllX {
-				minAllX = p.x
-			}
-			if p.y < minAllY {
-				minAllY = p.y
-			}
-			if p.x > maxAllX {
-				maxAllX = p.x
-			}
-			if p.y > maxAllY {
-				maxAllY = p.y
-			}
+			minAllX = MinF64(minAllX, p.x)
+			minAllY = MinF64(minAllY, p.y)
+			maxAllX = MaxF64(maxAllX, p.x)
+			maxAllY = MaxF64(maxAllY, p.y)
 			pi += 1
 		}
 		i += 1
 	}
+	LayoutExtent{
+		minX: minAllX
+		minY: minAllY
+		maxX: maxAllX
+		maxY: maxAllY
+	}
+}
 
-	let shiftX = if minAllX < cfg.margin {
-		cfg.margin - minAllX
+fun ApplyLayoutShift(
+	nodeLayouts: List[NodeLayout],
+	groupLayouts: List[GroupLayout],
+	edgeLayouts: List[EdgeLayout],
+	shiftX: F64,
+	shiftY: F64,
+) {
+	var i: I64 = 0
+	for i < nodeLayouts.Len() {
+		var nl = nodeLayouts[i]
+		nl.bounds = Rect2D.New(nl.bounds.x + shiftX, nl.bounds.y + shiftY, nl.bounds.width, nl.bounds.height)
+		nodeLayouts[i] = nl
+		i += 1
+	}
+	i = 0
+	for i < groupLayouts.Len() {
+		var gl = groupLayouts[i]
+		gl.bounds = Rect2D.New(gl.bounds.x + shiftX, gl.bounds.y + shiftY, gl.bounds.width, gl.bounds.height)
+		groupLayouts[i] = gl
+		i += 1
+	}
+	i = 0
+	for i < edgeLayouts.Len() {
+		var el = edgeLayouts[i]
+		let pts = el.points
+		var pi: I64 = 0
+		for pi < pts.Len() {
+			let p = pts[pi]
+			pts[pi] = Point2D.New(p.x + shiftX, p.y + shiftY)
+			pi += 1
+		}
+		el.labelPos = Point2D.New(el.labelPos.x + shiftX, el.labelPos.y + shiftY)
+		edgeLayouts[i] = el
+		i += 1
+	}
+}
+
+/// Runs the full Sugiyama layered DAG auto-layout and orthogonal obstacle-avoiding router.
+pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! DiagramError {
+	let n = graph.nodes.Len()
+	let m = graph.edges.Len()
+	let gCount = graph.groups.Len()
+	if n > MAX_DIAGRAM_NODES {
+		return .Err(DiagramError.New(.LimitExceeded, "diagram node count exceeds MAX_DIAGRAM_NODES"))
+	}
+	if m > MAX_DIAGRAM_EDGES {
+		return .Err(DiagramError.New(.LimitExceeded, "diagram edge count exceeds MAX_DIAGRAM_EDGES"))
+	}
+
+	let idx = try ValidateAndIndexGraph(graph)
+
+	if !(cfg.layerGap >= 4.0 && cfg.layerGap < 1000000.0) ||
+			!(cfg.nodeGap >= 4.0 && cfg.nodeGap < 1000000.0) ||
+			!(cfg.margin >= 0.0 && cfg.margin < 1000000.0) || cfg.crossingPasses < 0 {
+		return .Err(DiagramError.New(.InvalidConfig, "diagram layout config contains invalid spacing or pass count"))
+	}
+
+	if n == 0 {
+		return .Ok(DiagramLayout{
+			title: graph.title
+			width: cfg.margin * 2.0
+			height: cfg.margin * 2.0
+			direction: cfg.direction
+			nodes: []
+			edges: []
+			groups: []
+			crossingCount: 0
+			reversedEdgeCount: 0
+		})
+	}
+
+	let dag = BuildCsrAndBreakCycles(n, m, idx)
+	let layers = AssignLayersAndGroup(n, dag)
+	ReduceCrossings(layers, dag, cfg.crossingPasses)
+	let totalCrossings = CountAllCrossings(layers, dag)
+
+	let nodesSl = graph.nodes.AsSlice()
+	let nodeBounds = PlaceLayerNodes(nodesSl, layers, gCount, cfg)
+	let boundsSl = nodeBounds.AsSlice()
+	let layerOfSl = layers.layerOf.AsSlice()
+	let orderOfSl = layers.orderOf.AsSlice()
+	let nodeLayouts = List[NodeLayout].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		nodeLayouts.Push(NodeLayout{
+			node: nodesSl[i]
+			bounds: boundsSl[i]
+			layer: layerOfSl[i]
+			orderInLayer: orderOfSl[i]
+		})
+		i += 1
+	}
+
+	let groupLayouts = ComputeGroupLayouts(graph.groups.AsSlice(), nodesSl, boundsSl)
+	let edgeLayouts = RouteOrthogonalEdgesWithLayers(
+		graph,
+		nodeLayouts,
+		boundsSl,
+		layerOfSl,
+		layers.layerOff.AsSlice(),
+		layers.layerNodes.AsSlice(),
+		idx.rawFrom.AsSlice(),
+		idx.rawTo.AsSlice(),
+		dag.isReversed.AsSlice(),
+		cfg,
+		cfg.layerGap > cfg.obstacleClearance,
+	)
+
+	let ext = ComputeLayoutExtent(boundsSl, groupLayouts, edgeLayouts, cfg.margin)
+	let shiftX = if ext.minX < cfg.margin {
+		cfg.margin - ext.minX
 	} else {
 		0.0
 	}
-	let shiftY = if minAllY < cfg.margin {
-		cfg.margin - minAllY
+	let shiftY = if ext.minY < cfg.margin {
+		cfg.margin - ext.minY
 	} else {
 		0.0
 	}
+	var maxAllX = ext.maxX
+	var maxAllY = ext.maxY
 	if shiftX > 0.0 || shiftY > 0.0 {
-		i = 0
-		for i < n {
-			var nl = nodeLayouts[i]
-			nl.bounds = Rect2D.New(nl.bounds.x + shiftX, nl.bounds.y + shiftY, nl.bounds.width, nl.bounds.height)
-			nodeLayouts[i] = nl
-			i += 1
-		}
-		i = 0
-		for i < groupLayouts.Len() {
-			var gl = groupLayouts[i]
-			gl.bounds = Rect2D.New(gl.bounds.x + shiftX, gl.bounds.y + shiftY, gl.bounds.width, gl.bounds.height)
-			groupLayouts[i] = gl
-			i += 1
-		}
-		i = 0
-		for i < edgeLayouts.Len() {
-			var el = edgeLayouts[i]
-			let pts = el.points
-			var pi: I64 = 0
-			for pi < pts.Len() {
-				let p = pts[pi]
-				pts[pi] = Point2D.New(p.x + shiftX, p.y + shiftY)
-				pi += 1
-			}
-			el.labelPos = Point2D.New(el.labelPos.x + shiftX, el.labelPos.y + shiftY)
-			edgeLayouts[i] = el
-			i += 1
-		}
+		ApplyLayoutShift(nodeLayouts, groupLayouts, edgeLayouts, shiftX, shiftY)
 		maxAllX += shiftX
 		maxAllY += shiftY
 	}
@@ -762,6 +329,6 @@ pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> DiagramLayout ! D
 		edges: edgeLayouts
 		groups: groupLayouts
 		crossingCount: totalCrossings
-		reversedEdgeCount: reversedCount
+		reversedEdgeCount: dag.reversedCount
 	})
 }

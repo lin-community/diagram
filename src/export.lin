@@ -1,11 +1,7 @@
-//! `DiagramExporter` DIP trait, XSS-safe `SvgDiagramExporter` (`svg` + `icons`),
-//! and crisp RGBA bitmap `CanvasDiagramExporter` (`draw2d` + `icons`).
+//! `DiagramExporter` dependency-inversion trait and shared zero-allocation
+//! SVG/geometry formatting primitives.
 
-import bytes
 import core.math
-import draw2d
-import icons
-import svg
 
 /// Dependency-inversion contract for exporting a laid-out `DiagramLayout`.
 /// L3/L4 callers (such as PDF, DOCX, or PPTX writers) implement this trait externally
@@ -20,6 +16,24 @@ pub trait DiagramExporter {
 	/// Serializes `layout` into raw output bytes.
 	fun Export(self, layout: DiagramLayout) -> List[U8] ! DiagramError
 }
+
+// Non-zero for XML special characters: '"' (34), '&' (38), '\'' (39), '<' (60), '>' (62).
+const SVG_ESC_LUT: Slice[U8] = [
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+	1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
 
 @Inline
 @NoGC
@@ -79,7 +93,22 @@ fun AppendCoord(var sb: StringBuilder, v: F64) {
 	sb.AppendSlice(buf.AsSlice()[pos..24])
 }
 
-/// Appends XML/SVG-escaped attribute/text content directly into `sb` with a zero-alloc clean fast path.
+@Cold
+fun AppendSvgEntity(var sb: StringBuilder, b: U8) {
+	if b == b'&' {
+		sb.Append("&amp;")
+	} else if b == b'<' {
+		sb.Append("&lt;")
+	} else if b == b'>' {
+		sb.Append("&gt;")
+	} else if b == b'"' {
+		sb.Append("&quot;")
+	} else {
+		sb.Append("&#39;")
+	}
+}
+
+/// Appends XML/SVG-escaped attribute/text content directly into `sb` with a zero-alloc LUT fast path.
 fun AppendSvgEscaped(var sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
 	let n = bs.Len()
@@ -90,21 +119,11 @@ fun AppendSvgEscaped(var sb: StringBuilder, s: String) {
 	var i: I64 = 0
 	for i < n {
 		let b = bs[i]
-		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+		if SVG_ESC_LUT[b as I64] != 0u8 {
 			if i > chunkStart {
 				sb.AppendSlice(bs[chunkStart..i])
 			}
-			if b == b'&' {
-				sb.Append("&amp;")
-			} else if b == b'<' {
-				sb.Append("&lt;")
-			} else if b == b'>' {
-				sb.Append("&gt;")
-			} else if b == b'"' {
-				sb.Append("&quot;")
-			} else {
-				sb.Append("&#39;")
-			}
+			AppendSvgEntity(var sb, b)
 			chunkStart = i + 1
 		}
 		i += 1
@@ -124,6 +143,7 @@ struct ArrowTri {
 }
 
 /// Computes arrowhead triangle vertices at tip `pEnd` pointing from `pPrev`.
+@NoGC
 fun ComputeArrowTriangle(pPrev: Point2D, pEnd: Point2D, size: F64) -> ArrowTri {
 	let dx = pEnd.x - pPrev.x
 	let dy = pEnd.y - pPrev.y
@@ -136,597 +156,7 @@ fun ComputeArrowTriangle(pPrev: Point2D, pEnd: Point2D, size: F64) -> ArrowTri {
 	let py = ux * (size * 0.45)
 	ArrowTri{
 		p0: pEnd
-		p1: Point2D.New(bx + px, by + py)
-		p2: Point2D.New(bx - px, by - py)
-	}
-}
-
-/// XSS-safe SVG exporter built on `svg` (sanitizer/parser verification) and `icons` (embedded vector glyphs).
-pub struct SvgDiagramExporter {
-	pub backgroundColor: U32 = 0xFFFFFFFFu32
-	pub verifyWithSvgParser: Bool = true
-}
-
-def SvgDiagramExporter {
-	/// Creates an `SvgDiagramExporter` with white background and strict `svg.ParseSvg(..., true)` verification.
-	pub fun New() -> SvgDiagramExporter {
-		SvgDiagramExporter{}
-	}
-
-	/// Renders `layout` as an XSS-safe SVG XML string (verified against `svg.ParseSvg` when enabled).
-	pub fun ExportSvgString(self, layout: DiagramLayout) -> String ! DiagramError {
-		let w = if layout.width < 1.0 {
-			1.0
-		} else {
-			layout.width
-		}
-		let h = if layout.height < 1.0 {
-			1.0
-		} else {
-			layout.height
-		}
-		let groupsSl = layout.groups.AsSlice()
-		let edgesSl = layout.edges.AsSlice()
-		let nodesSl = layout.nodes.AsSlice()
-		let estCap = 512 + nodesSl.Len() * 280 + edgesSl.Len() * 200 + groupsSl.Len() * 220
-		var sb = StringBuilder.WithCapacity(estCap)
-
-		sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width=""#)
-		AppendCoord(var sb, w)
-		sb.Append(#"" height=""#)
-		AppendCoord(var sb, h)
-		sb.Append(#"" viewBox="0 0 "#)
-		AppendCoord(var sb, w)
-		sb.AppendByte(b' ')
-		AppendCoord(var sb, h)
-		sb.Append("\">")
-		if layout.title.Len() > 0 {
-			sb.Append("<title>")
-			AppendSvgEscaped(var sb, layout.title)
-			sb.Append("</title>")
-		}
-
-		// Background rect
-		sb.Append(#"<rect x="0" y="0" width=""#)
-		AppendCoord(var sb, w)
-		sb.Append(#"" height=""#)
-		AppendCoord(var sb, h)
-		sb.Append(#"" fill=""#)
-		AppendColorHex(var sb, self.backgroundColor)
-		sb.Append("\"/>")
-
-		// 1. Groups / Swimlanes
-		var i: I64 = 0
-		for i < groupsSl.Len() {
-			let gl = groupsSl[i]
-			let r = gl.bounds
-			sb.Append(#"<g data-group=""#)
-			AppendSvgEscaped(var sb, gl.group.id)
-			sb.Append(#""><rect x=""#)
-			AppendCoord(var sb, r.x)
-			sb.Append(#"" y=""#)
-			AppendCoord(var sb, r.y)
-			sb.Append(#"" width=""#)
-			AppendCoord(var sb, r.width)
-			sb.Append(#"" height=""#)
-			AppendCoord(var sb, r.height)
-			sb.Append(#"" rx="8" fill=""#)
-			AppendColorHex(var sb, gl.group.fillColor)
-			sb.Append(#"" stroke=""#)
-			AppendColorHex(var sb, gl.group.borderColor)
-			sb.Append(#"" stroke-width="1.2" stroke-dasharray="6,3"/>"#)
-			if gl.group.title.Len() > 0 {
-				sb.Append(#"<text x=""#)
-				AppendCoord(var sb, r.x + 10.0)
-				sb.Append(#"" y=""#)
-				AppendCoord(var sb, r.y + 16.0)
-				sb.Append(#"" font-family="sans-serif" font-size="12" font-weight="bold" fill=""#)
-				AppendColorHex(var sb, gl.group.titleColor)
-				sb.Append("\">")
-				AppendSvgEscaped(var sb, gl.group.title)
-				sb.Append("</text>")
-			}
-			sb.Append("</g>")
-			i += 1
-		}
-
-		// 2. Routed Orthogonal Edges + Arrowheads + Labels
-		i = 0
-		for i < edgesSl.Len() {
-			let el = edgesSl[i]
-			let ptsSl = el.points.AsSlice()
-			let pLen = ptsSl.Len()
-			if pLen >= 2 {
-				let strokeCol = el.edge.style.strokeColor
-				let strokeW = el.edge.style.strokeWidth
-				sb.Append(#"<g data-edge=""#)
-				AppendSvgEscaped(var sb, el.edge.id)
-				sb.Append(#""><path d="M"#)
-				AppendCoord(var sb, ptsSl[0].x)
-				sb.AppendByte(b' ')
-				AppendCoord(var sb, ptsSl[0].y)
-				var pi: I64 = 1
-				for pi < pLen {
-					sb.Append(" L")
-					AppendCoord(var sb, ptsSl[pi].x)
-					sb.AppendByte(b' ')
-					AppendCoord(var sb, ptsSl[pi].y)
-					pi += 1
-				}
-				sb.Append(#"" fill="none" stroke=""#)
-				AppendColorHex(var sb, strokeCol)
-				sb.Append(#"" stroke-width=""#)
-				AppendCoord(var sb, strokeW)
-				if el.edge.dashed {
-					sb.Append(#"" stroke-dasharray="5,4"#)
-				}
-				sb.Append("\"/>")
-
-				// Arrowhead honoring ArrowStyle (.Normal, .Open, .Diamond, .None)
-				let last = pLen - 1
-				match el.edge.arrowHead {
-					.None => {}
-					.Normal => {
-						let tri = ComputeArrowTriangle(ptsSl[last - 1], ptsSl[last], 9.0)
-						sb.Append(#"<polygon points=""#)
-						AppendCoord(var sb, tri.p0.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p0.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p1.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p1.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p2.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p2.y)
-						sb.Append(#"" fill=""#)
-						AppendColorHex(var sb, strokeCol)
-						sb.Append("\"/>")
-					}
-					.Open => {
-						let tri = ComputeArrowTriangle(ptsSl[last - 1], ptsSl[last], 9.0)
-						sb.Append(#"<polyline points=""#)
-						AppendCoord(var sb, tri.p1.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p1.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p0.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p0.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p2.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p2.y)
-						sb.Append(#"" fill="none" stroke=""#)
-						AppendColorHex(var sb, strokeCol)
-						sb.Append(#"" stroke-width=""#)
-						AppendCoord(var sb, strokeW)
-						sb.Append("\"/>")
-					}
-					.Diamond => {
-						let tri = ComputeArrowTriangle(ptsSl[last - 1], ptsSl[last], 7.0)
-						let midX = (tri.p1.x + tri.p2.x) * 0.5
-						let midY = (tri.p1.y + tri.p2.y) * 0.5
-						let tailX = 2.0 * midX - tri.p0.x
-						let tailY = 2.0 * midY - tri.p0.y
-						sb.Append(#"<polygon points=""#)
-						AppendCoord(var sb, tri.p0.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p0.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p1.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p1.y)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tailX)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tailY)
-						sb.AppendByte(b' ')
-						AppendCoord(var sb, tri.p2.x)
-						sb.AppendByte(b',')
-						AppendCoord(var sb, tri.p2.y)
-						sb.Append(#"" fill=""#)
-						AppendColorHex(var sb, strokeCol)
-						sb.Append("\"/>")
-					}
-				}
-
-				if el.edge.label.Len() > 0 {
-					sb.Append(#"<text x=""#)
-					AppendCoord(var sb, el.labelPos.x)
-					sb.Append(#"" y=""#)
-					AppendCoord(var sb, el.labelPos.y - 5.0)
-					sb.Append(#"" text-anchor="middle" font-family="sans-serif" font-size="11" fill=""#)
-					AppendColorHex(var sb, el.edge.style.labelColor)
-					sb.Append("\">")
-					AppendSvgEscaped(var sb, el.edge.label)
-					sb.Append("</text>")
-				}
-				sb.Append("</g>")
-			}
-			i += 1
-		}
-
-		// 3. Nodes + Shapes + Embedded `icons` Vector Glyphs + Labels
-		let iconSet = icons.DefaultIconSet.New()
-		i = 0
-		for i < nodesSl.Len() {
-			let nl = nodesSl[i]
-			let r = nl.bounds
-			let fillCol = nl.node.style.fillColor
-			let strokeCol = nl.node.style.strokeColor
-			let textCol = nl.node.style.textColor
-			let sw = nl.node.style.strokeWidth
-
-			sb.Append(#"<g data-node=""#)
-			AppendSvgEscaped(var sb, nl.node.id)
-			sb.Append("\">")
-
-			match nl.node.shape {
-				.Diamond => {
-					sb.Append(#"<polygon points=""#)
-					AppendCoord(var sb, r.CenterX())
-					sb.AppendByte(b',')
-					AppendCoord(var sb, r.y)
-					sb.AppendByte(b' ')
-					AppendCoord(var sb, r.Right())
-					sb.AppendByte(b',')
-					AppendCoord(var sb, r.CenterY())
-					sb.AppendByte(b' ')
-					AppendCoord(var sb, r.CenterX())
-					sb.AppendByte(b',')
-					AppendCoord(var sb, r.Bottom())
-					sb.AppendByte(b' ')
-					AppendCoord(var sb, r.x)
-					sb.AppendByte(b',')
-					AppendCoord(var sb, r.CenterY())
-					sb.Append(#"" fill=""#)
-					AppendColorHex(var sb, fillCol)
-					sb.Append(#"" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width=""#)
-					AppendCoord(var sb, sw)
-					sb.Append("\"/>")
-				}
-				.Circle => {
-					let rad = if r.width < r.height {
-						r.width * 0.5
-					} else {
-						r.height * 0.5
-					}
-					sb.Append(#"<circle cx=""#)
-					AppendCoord(var sb, r.CenterX())
-					sb.Append(#"" cy=""#)
-					AppendCoord(var sb, r.CenterY())
-					sb.Append(#"" r=""#)
-					AppendCoord(var sb, rad)
-					sb.Append(#"" fill=""#)
-					AppendColorHex(var sb, fillCol)
-					sb.Append(#"" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width=""#)
-					AppendCoord(var sb, sw)
-					sb.Append("\"/>")
-				}
-				.Cylinder => {
-					let ry = 8.0
-					sb.Append(#"<rect x=""#)
-					AppendCoord(var sb, r.x)
-					sb.Append(#"" y=""#)
-					AppendCoord(var sb, r.y + ry)
-					sb.Append(#"" width=""#)
-					AppendCoord(var sb, r.width)
-					sb.Append(#"" height=""#)
-					AppendCoord(var sb, r.height - ry * 2.0)
-					sb.Append(#"" fill=""#)
-					AppendColorHex(var sb, fillCol)
-					sb.Append(#"" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width=""#)
-					AppendCoord(var sb, sw)
-					sb.Append("\"/>")
-					sb.Append(#"<ellipse cx=""#)
-					AppendCoord(var sb, r.CenterX())
-					sb.Append(#"" cy=""#)
-					AppendCoord(var sb, r.y + ry)
-					sb.Append(#"" rx=""#)
-					AppendCoord(var sb, r.width * 0.5)
-					sb.Append(#"" ry=""#)
-					AppendCoord(var sb, ry)
-					sb.Append(#"" fill=""#)
-					AppendColorHex(var sb, fillCol)
-					sb.Append(#"" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width=""#)
-					AppendCoord(var sb, sw)
-					sb.Append("\"/>")
-				}
-				_ => {
-					let rx = match nl.node.shape {
-						.Rectangle => 0.0
-						.Stadium => r.height * 0.5
-						_ => nl.node.style.cornerRadius
-					}
-					sb.Append(#"<rect x=""#)
-					AppendCoord(var sb, r.x)
-					sb.Append(#"" y=""#)
-					AppendCoord(var sb, r.y)
-					sb.Append(#"" width=""#)
-					AppendCoord(var sb, r.width)
-					sb.Append(#"" height=""#)
-					AppendCoord(var sb, r.height)
-					if rx > 0.0 {
-						sb.Append(#"" rx=""#)
-						AppendCoord(var sb, rx)
-					}
-					sb.Append(#"" fill=""#)
-					AppendColorHex(var sb, fillCol)
-					sb.Append(#"" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width=""#)
-					AppendCoord(var sb, sw)
-					sb.Append("\"/>")
-				}
-			}
-
-			// Optional vector icon from `icons` catalog
-			var labelCenterX = r.CenterX()
-			if let .Some(icName) = nl.node.iconName {
-				if let .Some(pathD) = iconSet.PathData(icName) {
-					let iconSize = 18.0
-					let ix = r.x + 12.0
-					let iy = r.CenterY() - iconSize * 0.5
-					let scale = iconSize / 24.0
-					sb.Append(#"<g transform="translate("#)
-					AppendCoord(var sb, ix)
-					sb.AppendByte(b',')
-					AppendCoord(var sb, iy)
-					sb.Append(") scale(")
-					AppendCoord(var sb, scale)
-					sb.Append(#")"><path d=""#)
-					AppendSvgEscaped(var sb, pathD)
-					sb.Append(#"" fill="none" stroke=""#)
-					AppendColorHex(var sb, strokeCol)
-					sb.Append(#"" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>"#)
-					labelCenterX = r.x + 22.0 + (r.width - 22.0) * 0.5
-				}
-			}
-
-			// Node label (strictly XML-escaped)
-			if nl.node.label.Len() > 0 {
-				sb.Append(#"<text x=""#)
-				AppendCoord(var sb, labelCenterX)
-				sb.Append(#"" y=""#)
-				AppendCoord(var sb, r.CenterY() + 4.0)
-				sb.Append(#"" text-anchor="middle" font-family="sans-serif" font-size="13" fill=""#)
-				AppendColorHex(var sb, textCol)
-				sb.Append("\">")
-				AppendSvgEscaped(var sb, nl.node.label)
-				sb.Append("</text>")
-			}
-			sb.Append("</g>")
-			i += 1
-		}
-
-		sb.Append("</svg>")
-		let rawSvg = sb.Build()
-
-		// Strict XSS/well-formedness verification via `svg.ParseSvg(rawSvg, true)`
-		if self.verifyWithSvgParser {
-			match svg.ParseSvg(rawSvg, true) {
-				.Ok(_) => {}
-				.Err(e) => {
-					return .Err(DiagramError.New(.SvgValidationFailed, "svg sanitizer rejected output: " + e.ToString()))
-				}
-			}
-		}
-		.Ok(rawSvg)
-	}
-}
-
-def SvgDiagramExporter: DiagramExporter {
-	pub fun FormatName(self) -> String {
-		_ = self
-		"svg"
-	}
-
-	pub fun MimeType(self) -> String {
-		_ = self
-		"image/svg+xml"
-	}
-
-	pub fun Export(self, layout: DiagramLayout) -> List[U8] ! DiagramError {
-		let xml = try self.ExportSvgString(layout)
-		.Ok(bytes.FromStringBytes(xml))
-	}
-}
-
-/// Crisp RGBA8888 bitmap exporter powered by `draw2d` anti-aliased primitives and `icons`.
-pub struct CanvasDiagramExporter {
-	pub backgroundColor: U32 = 0xFFFFFFFFu32
-	pub scale: F64 = 1.0
-	pub maxDimension: I64 = 4096
-}
-
-def CanvasDiagramExporter {
-	/// Creates a `CanvasDiagramExporter` with white background at 1x scale.
-	pub fun New() -> CanvasDiagramExporter {
-		CanvasDiagramExporter{}
-	}
-
-	/// Renders `layout` directly onto a `draw2d.CanvasRgba`.
-	pub fun RenderCanvas(self, layout: DiagramLayout) -> draw2d.CanvasRgba ! DiagramError {
-		let s = if self.scale <= 0.1 { 1.0 } else { self.scale }
-		let wRaw = (layout.width * s + 0.999) as I64
-		let hRaw = (layout.height * s + 0.999) as I64
-		let w = if wRaw < 1 { 1 } else { wRaw }
-		let h = if hRaw < 1 { 1 } else { hRaw }
-		if w > self.maxDimension || h > self.maxDimension {
-			return .Err(DiagramError.New(.LimitExceeded, "canvas bitmap dimensions exceed maxDimension"))
-		}
-
-		var canvas = draw2d.CanvasRgba.NewFilled(w, h, self.backgroundColor)
-
-		// 1. Groups / Swimlanes
-		let groupsSl = layout.groups.AsSlice()
-		var i: I64 = 0
-		for i < groupsSl.Len() {
-			let gl = groupsSl[i]
-			let r = gl.bounds
-			canvas.FillRoundedRectAA(r.x * s, r.y * s, r.width * s, r.height * s, 8.0 * s, gl.group.fillColor)
-			canvas.StrokeRoundedRectAA(
-				r.x * s,
-				r.y * s,
-				r.width * s,
-				r.height * s,
-				8.0 * s,
-				1.2 * s,
-				gl.group.borderColor,
-			)
-			if gl.group.title.Len() > 0 {
-				canvas.DrawText(
-					((r.x + 8.0) * s) as I64,
-					((r.y + 6.0) * s) as I64,
-					gl.group.title,
-					gl.group.titleColor,
-					1,
-				)
-			}
-			i += 1
-		}
-
-		// 2. Orthogonal Edges & Arrowheads
-		let edgesSl = layout.edges.AsSlice()
-		i = 0
-		for i < edgesSl.Len() {
-			let el = edgesSl[i]
-			let col = el.edge.style.strokeColor
-			let sw = el.edge.style.strokeWidth * s
-			let ptsSl = el.points.AsSlice()
-			var pi: I64 = 0
-			for pi + 1 < ptsSl.Len() {
-				let a = ptsSl[pi]
-				let b = ptsSl[pi + 1]
-				canvas.DrawLineAA(a.x * s, a.y * s, b.x * s, b.y * s, sw, col)
-				pi += 1
-			}
-			let drawArrow = match el.edge.arrowHead {
-				.None => false
-				_ => true
-			}
-			if drawArrow && ptsSl.Len() >= 2 {
-				let last = ptsSl.Len() - 1
-				let tri = ComputeArrowTriangle(ptsSl[last - 1], ptsSl[last], 9.0)
-				canvas.FillTriangleAA(
-					tri.p0.x * s,
-					tri.p0.y * s,
-					tri.p1.x * s,
-					tri.p1.y * s,
-					tri.p2.x * s,
-					tri.p2.y * s,
-					col,
-				)
-			}
-			if el.edge.label.Len() > 0 {
-				canvas.DrawText(
-					((el.labelPos.x - 16.0) * s) as I64,
-					((el.labelPos.y - 12.0) * s) as I64,
-					el.edge.label,
-					el.edge.style.labelColor,
-					1,
-				)
-			}
-			i += 1
-		}
-
-		// 3. Nodes + Shapes + Rasterized `icons` + Bitmap Labels
-		let nodesSl = layout.nodes.AsSlice()
-		i = 0
-		for i < nodesSl.Len() {
-			let nl = nodesSl[i]
-			let r = nl.bounds
-			let fill = nl.node.style.fillColor
-			let stroke = nl.node.style.strokeColor
-			let textCol = nl.node.style.textColor
-			let sw = nl.node.style.strokeWidth * s
-
-			match nl.node.shape {
-				.Circle => {
-					let rad = (if r.width < r.height {
-						r.width * 0.5
-					} else {
-						r.height * 0.5
-					}) * s
-					canvas.FillCircleAA(r.CenterX() * s, r.CenterY() * s, rad, fill)
-					canvas.StrokeCircleAA(r.CenterX() * s, r.CenterY() * s, rad, sw, stroke)
-				}
-				.Diamond => {
-					let top = Point2D.New(r.CenterX() * s, r.y * s)
-					let right = Point2D.New(r.Right() * s, r.CenterY() * s)
-					let bot = Point2D.New(r.CenterX() * s, r.Bottom() * s)
-					let left = Point2D.New(r.x * s, r.CenterY() * s)
-					canvas.FillTriangleAA(top.x, top.y, right.x, right.y, bot.x, bot.y, fill)
-					canvas.FillTriangleAA(top.x, top.y, bot.x, bot.y, left.x, left.y, fill)
-					canvas.DrawLineAA(top.x, top.y, right.x, right.y, sw, stroke)
-					canvas.DrawLineAA(right.x, right.y, bot.x, bot.y, sw, stroke)
-					canvas.DrawLineAA(bot.x, bot.y, left.x, left.y, sw, stroke)
-					canvas.DrawLineAA(left.x, left.y, top.x, top.y, sw, stroke)
-				}
-				_ => {
-					let rad = match nl.node.shape {
-						.Rectangle => 0.0
-						.Stadium => r.height * 0.5 * s
-						_ => nl.node.style.cornerRadius * s
-					}
-					canvas.FillRoundedRectAA(r.x * s, r.y * s, r.width * s, r.height * s, rad, fill)
-					canvas.StrokeRoundedRectAA(r.x * s, r.y * s, r.width * s, r.height * s, rad, sw, stroke)
-				}
-			}
-
-			var textX = (r.x + 12.0) * s
-			if let .Some(icName) = nl.node.iconName {
-				let iconPx = (18.0 * s) as I64
-				let ix = ((r.x + 10.0) * s) as I64
-				let iy = ((r.CenterY() - 9.0) * s) as I64
-				if icons.RenderIconToSurface(icName, var canvas, ix, iy, iconPx, stroke, 1.8) {
-					textX = (r.x + 34.0) * s
-				}
-			}
-			if nl.node.label.Len() > 0 {
-				canvas.DrawText(textX as I64, ((r.CenterY() - 4.0) * s) as I64, nl.node.label, textCol, 1)
-			}
-			i += 1
-		}
-
-		.Ok(canvas)
-	}
-}
-
-def CanvasDiagramExporter: DiagramExporter {
-	pub fun FormatName(self) -> String {
-		_ = self
-		"rgba8888"
-	}
-
-	pub fun MimeType(self) -> String {
-		_ = self
-		"application/octet-stream"
-	}
-
-	pub fun Export(self, layout: DiagramLayout) -> List[U8] ! DiagramError {
-		let canvas = try self.RenderCanvas(layout)
-		let pxSl = canvas.Pixels().AsSlice()
-		let out = List[U8].WithCapacity(pxSl.Len() * 4)
-		var i: I64 = 0
-		for i < pxSl.Len() {
-			let c = pxSl[i]
-			out.Push(draw2d.RgbaToR(c))
-			out.Push(draw2d.RgbaToG(c))
-			out.Push(draw2d.RgbaToB(c))
-			out.Push(draw2d.RgbaToA(c))
-			i += 1
-		}
-		.Ok(out)
+		p1: Point2D{ x: bx + px; y: by + py }
+		p2: Point2D{ x: bx - px; y: by - py }
 	}
 }

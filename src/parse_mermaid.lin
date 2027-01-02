@@ -1,0 +1,240 @@
+//! Mermaid (`flowchart` / `graph`) text parser and shared token upsert helpers.
+
+import std.strings
+
+struct ParsedNodeToken {
+	id: String
+	label: String
+	shape: NodeShape
+	explicitLabel: Bool
+}
+
+@NoGC
+fun FindSubstring(hay: String, needle: String) -> I64 {
+	let hb = hay.Bytes()
+	let nb = needle.Bytes()
+	let hLen = hb.Len()
+	let nLen = nb.Len()
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > hLen {
+		return -1
+	}
+	let first = nb[0]
+	let limit = hLen - nLen
+	var i: I64 = 0
+	for i <= limit {
+		if hb[i] == first {
+			var j: I64 = 1
+			for j < nLen && hb[i + j] == nb[j] {
+				j += 1
+			}
+			if j == nLen {
+				return i
+			}
+		}
+		i += 1
+	}
+	-1
+}
+
+fun StripOuterQuotes(s: String) -> String {
+	let t = s.Trim()
+	if t.Len() >= 2 && ((t.StartsWith("\"") && t.EndsWith("\"")) || (t.StartsWith("'") && t.EndsWith("'"))) {
+		return t.Slice(1, t.Len() - 1)
+	}
+	t
+}
+
+fun ParseMermaidNodeToken(raw: String) -> ParsedNodeToken {
+	let t = raw.Trim()
+	var cut: I64 = -1
+	var i: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b == b'[' || b == b'(' || b == b'{' {
+			cut = i
+			break
+		}
+		i += 1
+	}
+	if cut <= 0 {
+		return ParsedNodeToken{
+			id: t
+			label: t
+			shape: .RoundedRect
+			explicitLabel: false
+		}
+	}
+	let id = t.Slice(0, cut).Trim()
+	let rest = t.Slice(cut, t.Len()).Trim()
+	var shape: NodeShape = .RoundedRect
+	var inner = rest
+	if rest.StartsWith("((") && rest.EndsWith("))") && rest.Len() >= 4 {
+		shape = .Circle
+		inner = rest.Slice(2, rest.Len() - 2)
+	} else if rest.StartsWith("([") && rest.EndsWith("])") && rest.Len() >= 4 {
+		shape = .Stadium
+		inner = rest.Slice(2, rest.Len() - 2)
+	} else if rest.StartsWith("[(") && rest.EndsWith(")]") && rest.Len() >= 4 {
+		shape = .Cylinder
+		inner = rest.Slice(2, rest.Len() - 2)
+	} else if rest.StartsWith("[") && rest.EndsWith("]") && rest.Len() >= 2 {
+		shape = .Rectangle
+		inner = rest.Slice(1, rest.Len() - 1)
+	} else if rest.StartsWith("(") && rest.EndsWith(")") && rest.Len() >= 2 {
+		shape = .RoundedRect
+		inner = rest.Slice(1, rest.Len() - 1)
+	} else if rest.StartsWith("{") && rest.EndsWith("}") && rest.Len() >= 2 {
+		shape = .Diamond
+		inner = rest.Slice(1, rest.Len() - 1)
+	}
+	let label = StripOuterQuotes(inner)
+	ParsedNodeToken{
+		id: id
+		label: if label.Len() > 0 { label } else { id }
+		shape: shape
+		explicitLabel: true
+	}
+}
+
+fun UpsertNode(
+	var g: DiagramGraph,
+	nodeIdx: Map[String, I64],
+	tok: ParsedNodeToken,
+	curGroup: ?String,
+) -> Unit ! DiagramError {
+	if tok.id.Len() == 0 {
+		return .Ok(.())
+	}
+	if let .Some(idx) = nodeIdx.Get(tok.id) {
+		if tok.explicitLabel {
+			var existing = g.nodes[idx]
+			existing.label = tok.label
+			existing.shape = tok.shape
+			if existing.groupId.IsNone() && curGroup.IsSome() {
+				existing.groupId = curGroup
+			}
+			g.nodes[idx] = existing
+		}
+		return .Ok(.())
+	}
+	if g.nodes.Len() >= MAX_DIAGRAM_NODES {
+		return .Err(DiagramError.New(.LimitExceeded, "parsed node count exceeds MAX_DIAGRAM_NODES"))
+	}
+	var n = DiagramNode.New(tok.id, tok.label)
+	n.shape = tok.shape
+	n.groupId = curGroup
+	let newIdx = g.nodes.Len()
+	g.AddNode(n)
+	nodeIdx.Set(tok.id, newIdx)
+	.Ok(.())
+}
+
+fun ParseMermaidEdgeLine(
+	var g: DiagramGraph,
+	nodeIdx: Map[String, I64],
+	curGroup: ?String,
+	line: String,
+	arrowPos: I64,
+	arrowLen: I64,
+	isDashed: Bool,
+	var edgeSeq: I64,
+) -> Unit ! DiagramError {
+	let lhsRaw = line.Slice(0, arrowPos).Trim()
+	var rhsRaw = line.Slice(arrowPos + arrowLen, line.Len()).Trim()
+	var edgeLabel = ""
+	if rhsRaw.StartsWith("|") {
+		let afterBar = rhsRaw.Slice(1, rhsRaw.Len())
+		let endBar = FindSubstring(afterBar, "|")
+		if endBar >= 0 {
+			edgeLabel = StripOuterQuotes(afterBar.Slice(0, endBar))
+			rhsRaw = afterBar.Slice(endBar + 1, afterBar.Len()).Trim()
+		}
+	}
+	let fromTok = ParseMermaidNodeToken(lhsRaw)
+	let toTok = ParseMermaidNodeToken(rhsRaw)
+	try UpsertNode(var g, nodeIdx, fromTok, curGroup)
+	try UpsertNode(var g, nodeIdx, toTok, curGroup)
+	if fromTok.id.Len() > 0 && toTok.id.Len() > 0 {
+		if g.edges.Len() >= MAX_DIAGRAM_EDGES {
+			return .Err(DiagramError.New(.LimitExceeded, "parsed edge count exceeds MAX_DIAGRAM_EDGES"))
+		}
+		edgeSeq += 1
+		var e = DiagramEdge.New("e" + edgeSeq.ToString(), fromTok.id, toTok.id)
+		e.label = edgeLabel
+		e.dashed = isDashed
+		g.AddEdge(e)
+	}
+	.Ok(.())
+}
+
+fun ParseMermaidSubgraph(var g: DiagramGraph, groupIds: Map[String, Bool], groupStack: List[String], line: String) {
+	let rest = line.Slice(9, line.Len()).Trim()
+	var gid = rest
+	var gtitle = rest
+	let brPos = FindSubstring(rest, "[")
+	if brPos > 0 && rest.EndsWith("]") {
+		gid = rest.Slice(0, brPos).Trim()
+		gtitle = StripOuterQuotes(rest.Slice(brPos + 1, rest.Len() - 1))
+	}
+	if gid.Len() > 0 && !groupIds.Has(gid) {
+		g.AddGroup(DiagramGroup.New(gid, gtitle))
+		groupIds.Set(gid, true)
+	}
+	if gid.Len() > 0 {
+		groupStack.Push(gid)
+	}
+}
+
+/// Parses a Mermaid `flowchart` / `graph` specification into a validated `DiagramGraph`.
+pub fun ParseMermaid(input: String) -> DiagramGraph ! DiagramError {
+	var g = DiagramGraph.New("Mermaid")
+	let nodeIdx: Map[String, I64] = [:]
+	let groupIds: Map[String, Bool] = [:]
+	let groupStack: List[String] = []
+	var edgeSeq: I64 = 0
+
+	let lines = input.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		var line = lines[li].Trim()
+		li += 1
+		if line.EndsWith(";") {
+			line = line.Slice(0, line.Len() - 1).Trim()
+		}
+		if line.Len() == 0 || line.StartsWith("%%") || line.StartsWith("flowchart ") ||
+				line.StartsWith("graph ") || line == "flowchart" || line == "graph" {
+			continue
+		}
+		if line == "end" {
+			if groupStack.Len() > 0 {
+				_ = groupStack.Pop()
+			}
+			continue
+		}
+		if line.StartsWith("subgraph ") {
+			ParseMermaidSubgraph(var g, groupIds, groupStack, line)
+			continue
+		}
+
+		let curGroup: ?String = if groupStack.Len() > 0 {
+			.Some(groupStack[groupStack.Len() - 1])
+		} else {
+			.None
+		}
+		let dashPos = FindSubstring(line, "-.->")
+		let solidPos = FindSubstring(line, "-->")
+		if dashPos > 0 && (solidPos < 0 || dashPos < solidPos) {
+			try ParseMermaidEdgeLine(var g, nodeIdx, curGroup, line, dashPos, 4, true, var edgeSeq)
+		} else if solidPos > 0 {
+			try ParseMermaidEdgeLine(var g, nodeIdx, curGroup, line, solidPos, 3, false, var edgeSeq)
+		} else {
+			try UpsertNode(var g, nodeIdx, ParseMermaidNodeToken(line), curGroup)
+		}
+	}
+
+	try g.Validate()
+	.Ok(g)
+}
