@@ -1,124 +1,39 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0)
+# diagram v0.1.4 — Pure-Lin L2 Diagram & Sugiyama DAG Auto-Layout Engine (Lin Programming Language)
 
-> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+> Pure-Lin (`[pure]`, `0 unsafe`, `0 FFI`) L2 diagram and DAG auto-layout engine with Sugiyama layered layout, obstacle-avoiding orthogonal edge routing, interactive hit-testing, Flowchart/StateMachine/Architecture/Sequence builders, Mermaid & Graphviz DOT interop, `DiagramExporter` DIP, XSS-safe SVG export, and `draw2d` RGBA bitmap export.
+> Repo: https://github.com/lin-community/diagram
+> License: Apache-2.0
+> Minimum Compiler: Lin >= 0.22.0
 
-## Syntax & Anti-Hallucination Quick Reference
-- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
-- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
-- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
-- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
-- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
-- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
-- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
-- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
-- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+## Install
 
-## Module `diagram`
-High-level domain builders for Flowcharts, State Machines, and Architecture Topologies.
-- `pub struct FlowchartBuilder { /* private fields */ }` — Fluent builder for Flowcharts (Start, Process, Decision, End).
-- `pub fun FlowchartBuilder.New(title: String) -> FlowchartBuilder` — Starts a new flowchart with `title`.
-- `pub fun FlowchartBuilder.Start(var self, id: String, label: String)` — Adds a start terminator stadium node.
-- `pub fun FlowchartBuilder.Process(var self, id: String, label: String)` — Adds a standard process step node.
-- `pub fun FlowchartBuilder.Decision(var self, id: String, label: String)` — Adds a diamond branch decision node.
-- `pub fun FlowchartBuilder.End(var self, id: String, label: String)` — Adds an end terminator stadium node.
-- `pub fun FlowchartBuilder.Flow(var self, fromNode: String, toNode: String, label: String)` — Connects two flowchart nodes with an optional branch label.
-- `pub fun FlowchartBuilder.Build(self) -> Result[DiagramGraph,DiagramError]` — Validates and returns the constructed `DiagramGraph`.
-- `pub struct StateMachineBuilder { /* private fields */ }` — Fluent builder for State Machines (Initial, State, Final, Transition).
-- `pub fun StateMachineBuilder.New(title: String) -> StateMachineBuilder` — Starts a new state machine diagram.
-- `pub fun StateMachineBuilder.Initial(var self, id: String)` — Adds an initial pseudo-state circle node.
-- `pub fun StateMachineBuilder.State(var self, id: String, label: String)` — Adds a named state node.
-- `pub fun StateMachineBuilder.Final(var self, id: String, label: String)` — Adds a terminal final state circle node.
-- `pub fun StateMachineBuilder.Transition(var self, fromState: String, toState: String, event: String)` — Adds a labeled state transition edge.
-- `pub fun StateMachineBuilder.Build(self) -> Result[DiagramGraph,DiagramError]` — Validates and returns the constructed `DiagramGraph`.
-- `pub struct ArchitectureBuilder { /* private fields */ }` — Fluent builder for Cloud / System Architecture Topologies with swimlanes and `icons` glyphs.
-- `pub fun ArchitectureBuilder.New(title: String) -> ArchitectureBuilder` — Starts a new architecture topology diagram.
-- `pub fun ArchitectureBuilder.Zone(var self, id: String, title: String)` — Adds a logical zone / swimlane container.
-- `pub fun ArchitectureBuilder.Service(var self, id: String, label: String, iconName: String, zoneId: Option[String])` — Adds a service node optionally bound to a zone and `icons` vector glyph (e.g. `"server"`, `"api"`).
-- `pub fun ArchitectureBuilder.Database(var self, id: String, label: String, zoneId: Option[String])` — Adds a database storage cylinder node with the `"database"` icon.
-- `pub fun ArchitectureBuilder.Gateway(var self, id: String, label: String, zoneId: Option[String])` — Adds a security gateway / edge node with the `"shield"` icon.
-- `pub fun ArchitectureBuilder.Link(var self, fromNode: String, toNode: String, label: String, dashed: Bool)` — Connects two architecture components with a protocol/flow label.
-- `pub fun ArchitectureBuilder.Build(self) -> Result[DiagramGraph,DiagramError]` — Validates and returns the constructed `DiagramGraph`.
-- `pub struct SequenceBuilder { /* private fields */ }` — Fluent builder for Sequence Diagrams (Participants + ordered synchronous/dashed messages).
-- `pub fun SequenceBuilder.New(title: String) -> SequenceBuilder` — Starts a new sequence diagram with `title`.
-- `pub fun SequenceBuilder.Participant(var self, id: String, label: String)` — Registers a participant lifeline swimlane and header node.
-- `pub fun SequenceBuilder.Message(var self, fromId: String, toId: String, label: String, dashed: Bool)` — Appends an ordered message from participant `fromId` to participant `toId`.
-- `pub fun SequenceBuilder.Build(self) -> Result[DiagramGraph,DiagramError]` — Validates and returns the constructed `DiagramGraph`.
-- `pub enum DiagramErrorKind { DuplicateId UnknownNode UnknownGroup InvalidConfig LimitExceeded SvgValidationFailed ExportFailure }` — Error categories produced by graph validation, layout, routing, and export operations.
-- `pub fun DiagramErrorKind.Eq(self, other: DiagramErrorKind) -> Bool` — Structural equality for `DiagramErrorKind`.
-- `pub fun DiagramErrorKind.ToString(self) -> String` — Human-readable kind string.
-- `pub struct DiagramError { pub kind: DiagramErrorKind pub message: String }` — Structured error returned by fallible `diagram` operations.
-- `pub fun DiagramError.New(kind: DiagramErrorKind, message: String) -> DiagramError` — Constructs a new `DiagramError`.
-- `pub fun DiagramError.ToString(self) -> String` — Formats this error as `"<Kind>: <message>"`.
-- `pub trait DiagramExporter { fun FormatName(self) -> String fun MimeType(self) -> String fun Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError] }` — Dependency-inversion contract for exporting a laid-out `DiagramLayout`.
-- `pub struct CanvasDiagramExporter { pub backgroundColor: U32 pub scale: F64 pub maxDimension: I64 }` — Crisp RGBA8888 bitmap exporter powered by `draw2d` anti-aliased primitives and `icons`.
-- `pub fun CanvasDiagramExporter.New() -> CanvasDiagramExporter` — Creates a `CanvasDiagramExporter` with white background at 1x scale.
-- `pub fun CanvasDiagramExporter.RenderCanvas(self, layout: DiagramLayout) -> Result[draw2d.CanvasRgba,DiagramError]` — Renders `layout` directly onto a `draw2d.CanvasRgba`.
-- `pub fun CanvasDiagramExporter.FormatName(self) -> String`
-- `pub fun CanvasDiagramExporter.MimeType(self) -> String`
-- `pub fun CanvasDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
-- `pub struct SvgDiagramExporter { pub backgroundColor: U32 pub verifyWithSvgParser: Bool }` — XSS-safe SVG exporter built on `svg` (sanitizer/parser verification) and `icons` (embedded vector glyphs).
-- `pub fun SvgDiagramExporter.New() -> SvgDiagramExporter` — Creates an `SvgDiagramExporter` with white background and strict streaming `svg.SanitizeSvg` verification.
-- `pub fun SvgDiagramExporter.ExportSvgString(self, layout: DiagramLayout) -> Result[String,DiagramError]` — Renders `layout` as an XSS-safe SVG XML string (verified and sanitized via `svg` when enabled).
-- `pub fun SvgDiagramExporter.FormatName(self) -> String`
-- `pub fun SvgDiagramExporter.MimeType(self) -> String`
-- `pub fun SvgDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
-- `pub fun HitTestNode(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for diagram nodes (honoring Circle and Diamond geometry).
-- `pub fun HitTestEdge(layout: DiagramLayout, x: F64, y: F64, tolerance: F64) -> Option[String]` — Interactive hit-testing for routed edges within pixel `tolerance`.
-- `pub fun HitTestGroup(layout: DiagramLayout, x: F64, y: F64) -> Option[String]` — Interactive hit-testing for swimlane/group containers.
-- `pub fun LayoutGraph(graph: DiagramGraph, cfg: LayoutConfig) -> Result[DiagramLayout,DiagramError]` — Runs the full Sugiyama layered DAG auto-layout and orthogonal obstacle-avoiding router.
-- `pub const MAX_DIAGRAM_NODES: I64` — Maximum nodes permitted in a single diagram graph.
-- `pub const MAX_DIAGRAM_EDGES: I64` — Maximum edges permitted in a single diagram graph.
-- `pub struct Point2D { pub x: F64 pub y: F64 }` — 2D floating-point coordinate.
-- `pub fun Point2D.New(x: F64, y: F64) -> Point2D` — Constructs a 2D point.
-- `pub struct Rect2D { pub x: F64 pub y: F64 pub width: F64 pub height: F64 }` — Axis-aligned 2D rectangle.
-- `pub fun Rect2D.New(x: F64, y: F64, width: F64, height: F64) -> Rect2D` — Constructs a rectangle.
-- `pub fun Rect2D.CenterX(self) -> F64` — Center X coordinate.
-- `pub fun Rect2D.CenterY(self) -> F64` — Center Y coordinate.
-- `pub fun Rect2D.Right(self) -> F64` — Right edge (`x + width`).
-- `pub fun Rect2D.Bottom(self) -> F64` — Bottom edge (`y + height`).
-- `pub fun Rect2D.Contains(self, px: F64, py: F64) -> Bool` — Returns `true` if `(px, py)` lies within this rectangle (inclusive).
-- `pub enum NodeShape { Rectangle RoundedRect Diamond Circle Cylinder Stadium }` — Visual shape of a diagram node.
-- `pub enum PortSide { North South East West }` — Side of a node box where an explicit port attaches.
-- `pub struct NodePort { pub id: String pub side: PortSide pub offset: F64 }` — Named connection port on a diagram node.
-- `pub struct NodeStyle { pub fillColor: U32 pub strokeColor: U32 pub textColor: U32 pub strokeWidth: F64 pub cornerRadius: F64 }` — Visual styling for a diagram node (RGBA8888 `0xRRGGBBAA` packed colors matching `draw2d`).
-- `pub fun NodeStyle.Default() -> NodeStyle` — Default neutral slate card style.
-- `pub struct DiagramNode { pub id: String pub label: String pub shape: NodeShape pub iconName: Option[String] pub width: F64 pub height: F64 pub ports: List[NodePort] pub style: NodeStyle pub groupId: Option[String] }` — Node in a `DiagramGraph`.
-- `pub fun DiagramNode.New(id: String, label: String) -> DiagramNode` — Creates a node with sensible defaults.
-- `pub enum ArrowStyle { None Normal Open Diamond }` — Arrowhead style rendered at the target end of a directed edge.
-- `pub struct EdgeStyle { pub strokeColor: U32 pub strokeWidth: F64 pub labelColor: U32 }` — Visual styling for a directed edge.
-- `pub fun EdgeStyle.Default() -> EdgeStyle` — Default edge styling.
-- `pub struct DiagramEdge { pub id: String pub fromNode: String pub toNode: String pub fromPort: Option[String] pub toPort: Option[String] pub label: String pub arrowHead: ArrowStyle pub dashed: Bool pub style: EdgeStyle }` — Directed edge connecting two nodes (optionally via named ports).
-- `pub fun DiagramEdge.New(id: String, fromNode: String, toNode: String) -> DiagramEdge` — Creates a directed edge from `fromNode` to `toNode`.
-- `pub struct DiagramGroup { pub id: String pub title: String pub fillColor: U32 pub borderColor: U32 pub titleColor: U32 pub padding: F64 }` — Swimlane or logical group container wrapping member nodes.
-- `pub fun DiagramGroup.New(id: String, title: String) -> DiagramGroup` — Creates a group container with default styling.
-- `pub struct DiagramGraph { pub title: String pub nodes: List[DiagramNode] pub edges: List[DiagramEdge] pub groups: List[DiagramGroup] }` — Complete diagram graph model containing nodes, directed edges, and optional groups/swimlanes.
-- `pub fun DiagramGraph.New(title: String) -> DiagramGraph` — Creates an empty diagram graph.
-- `pub fun DiagramGraph.AddNode(var self, node: DiagramNode)` — Adds a node to the graph.
-- `pub fun DiagramGraph.AddEdge(var self, edge: DiagramEdge)` — Adds a directed edge to the graph.
-- `pub fun DiagramGraph.AddGroup(var self, group: DiagramGroup)` — Adds a swimlane/group container to the graph.
-- `pub fun DiagramGraph.Validate(self) -> Result[Unit,DiagramError]` — Validates uniqueness of node/edge/group IDs, endpoint existence, and size limits.
-- `pub enum LayoutDirection { TopToBottom LeftToRight }` — Primary flow axis for layered Sugiyama layout.
-- `pub struct LayoutConfig { pub direction: LayoutDirection pub layerGap: F64 pub nodeGap: F64 pub margin: F64 pub crossingPasses: I64 pub obstacleClearance: F64 }` — Configuration parameters for Sugiyama layered layout and orthogonal routing.
-- `pub fun LayoutConfig.Default() -> LayoutConfig` — Default top-to-bottom layout configuration.
-- `pub struct NodeLayout { pub node: DiagramNode pub bounds: Rect2D pub layer: I64 pub orderInLayer: I64 }` — Positioned node produced by layout.
-- `pub struct EdgeLayout { pub edge: DiagramEdge pub points: List[Point2D] pub labelPos: Point2D pub reversedForLayout: Bool }` — Routed edge produced by layout + orthogonal router.
-- `pub struct GroupLayout { pub group: DiagramGroup pub bounds: Rect2D }` — Computed bounding box for a swimlane/group container.
-- `pub struct DiagramLayout { pub title: String pub width: F64 pub height: F64 pub direction: LayoutDirection pub nodes: List[NodeLayout] pub edges: List[EdgeLayout] pub groups: List[GroupLayout] pub crossingCount: I64 pub reversedEdgeCount: I64 }` — Complete laid-out diagram ready for hit-testing or export via any `DiagramExporter`.
-- `pub fun DiagramLayout.FindNode(self, id: String) -> Option[NodeLayout]` — Looks up a positioned node by ID.
-- `pub fun DiagramLayout.FindEdge(self, id: String) -> Option[EdgeLayout]` — Looks up a routed edge by ID.
-- `pub fun ParseDot(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Graphviz DOT `digraph` specification into a validated `DiagramGraph`.
-- `pub fun ParseMermaid(input: String) -> Result[DiagramGraph,DiagramError]` — Parses a Mermaid `flowchart` / `graph` specification into a validated `DiagramGraph`.
-- `pub fun RouteOrthogonalEdges(graph: DiagramGraph, nodes: List[NodeLayout], rawFrom: List[I64], rawTo: List[I64], isReversed: List[Bool], cfg: LayoutConfig) -> List[EdgeLayout]` — Routes all edges orthogonally with bounding-box obstacle avoidance.
-- `pub fun ExportMermaid(graph: DiagramGraph, dir: LayoutDirection) -> String` — Serializes `graph` into deterministic Mermaid `flowchart TD` / `flowchart LR` syntax.
-- `pub fun ExportDot(graph: DiagramGraph, dir: LayoutDirection) -> String` — Serializes `graph` into deterministic Graphviz DOT `digraph` syntax.
-- `pub struct MermaidDiagramExporter {}` — `DiagramExporter` emitting Mermaid flowchart text from a `DiagramLayout`.
-- `pub fun MermaidDiagramExporter.New() -> MermaidDiagramExporter` — Constructs a `MermaidDiagramExporter`.
-- `pub fun MermaidDiagramExporter.FormatName(self) -> String`
-- `pub fun MermaidDiagramExporter.MimeType(self) -> String`
-- `pub fun MermaidDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
-- `pub struct DotDiagramExporter {}` — `DiagramExporter` emitting Graphviz DOT text from a `DiagramLayout`.
-- `pub fun DotDiagramExporter.New() -> DotDiagramExporter` — Constructs a `DotDiagramExporter`.
-- `pub fun DotDiagramExporter.FormatName(self) -> String`
-- `pub fun DotDiagramExporter.MimeType(self) -> String`
-- `pub fun DotDiagramExporter.Export(self, layout: DiagramLayout) -> Result[List[U8],DiagramError]`
+```toml
+[dependencies]
+"lin-community/diagram" = "0.1.4"
+```
 
+Dependencies (strictly L1/L2, zero L3 deps): `svg >= 0.1.0`, `draw2d >= 0.2.0`, `icons >= 0.1.0`, `bytes >= 0.3.0`.
+
+## Core Public Modules & APIs
+
+- **Model & Errors (`src/model.lin`, `src/error.lin`)**: Nodes (`Rectangle`, `RoundedRect`, `Diamond`, `Circle`, `Cylinder`, `Stadium`), ports (`North`/`South`/`East`/`West`), edges (`None`/`Normal`/`Open`/`Diamond` arrowheads), swimlanes/groups.
+- **Sugiyama Layout (`src/layout*.lin`)**: `LayoutGraph(graph, LayoutConfig.Default())` — iterative 3-color DFS cycle breaking, Kahn longest-path layering, barycenter crossing reduction, `TopToBottom`/`LeftToRight` placement.
+- **Routing & Hit-Testing (`src/routing*.lin`, `src/hittest.lin`)**: Manhattan orthogonal obstacle-avoiding edge routing, `HitTestNode`, `HitTestEdge`, `HitTestGroup`.
+- **Builders (`src/builders.lin`)**: `FlowchartBuilder`, `StateMachineBuilder`, `ArchitectureBuilder`, `SequenceBuilder`.
+- **Exporters & Text Interop (`src/export*.lin`, `src/text_formats.lin`, `src/parse_mermaid.lin`, `src/parse_dot.lin`)**: `DiagramExporter` trait, `SvgDiagramExporter` (`ExportSvgString`, sanitized via `svg.SanitizeSvg`), `CanvasDiagramExporter` (`draw2d`), `ExportMermaid`, `ExportDot`, `MermaidDiagramExporter`, `DotDiagramExporter`, `ParseMermaid`, `ParseDot`.
+
+## Measured Benchmarks (Lin 0.22.0, `aarch64-macos`, `--opt speed --time 100ms --samples 3`)
+
+- `BenchDiagramLayout200Nodes`: 259.8 us median (-54.0% vs v0.1.3, 148.4 KB/op, 604 allocs/op)
+- `BenchDiagramExportSvg`: 2.2 ms median (-41.3% vs v0.1.3, 34.0 MB/s, 231.5 KB/op, 11 allocs/op)
+
+## Scope & Limitations
+
+- Strictly L2 (`0` L3 deps, `0 unsafe`, `0 FFI`); PDF/DOCX/PPTX exporters plug in externally via `DiagramExporter`.
+- Deterministic Sugiyama layered layouts (not force-directed physics engines).
+
+## Documentation
+
+- Architecture: `docs/ARCHITECTURE.md`
+- Roadmap: `docs/ROADMAP.md`
+- README: `README.md`, `README.zh-CN.md`
